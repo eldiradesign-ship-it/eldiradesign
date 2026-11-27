@@ -1,0 +1,6 @@
+{
+  "name": "KonstrukTrack — Manajemen Proyek & Inventaris Gudang",
+  "description": "Aplikasi web manajemen proyek konstruksi, RAB, jasa tukang borongan, pembelanjaan bahan, dan inventaris gudang terintegrasi dengan Supabase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
