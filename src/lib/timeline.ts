@@ -5,6 +5,7 @@ import {
   ProjectMilestoneStatus,
   ProjectRabItem,
   ProjectStatus,
+  RabProductionMaterial,
 } from '../types/database';
 
 const MILESTONE_MARKER = '<!--KONSTRUKTRACK_MILESTONES-->';
@@ -15,19 +16,49 @@ export interface RabTimelineMeta {
   target_date: string;
   progress: number;
   status: ProjectMilestoneStatus;
+  materials?: RabProductionMaterial[];
+}
+
+function sanitizeRabMaterials(raw: unknown): RabProductionMaterial[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((m) => m && typeof m === 'object' && typeof (m as { name?: unknown }).name === 'string')
+    .map((m) => {
+      const obj = m as Record<string, unknown>;
+      const qty = Number(obj.quantity ?? 0);
+      const price = Number(obj.unit_price ?? 0);
+      return {
+        id: String(obj.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`),
+        material_id: typeof obj.material_id === 'string' && obj.material_id ? obj.material_id : null,
+        name: String(obj.name || '').trim(),
+        unit: typeof obj.unit === 'string' && obj.unit.trim() ? obj.unit.trim() : 'pcs',
+        quantity: Number.isNaN(qty) || qty < 0 ? 0 : qty,
+        unit_price: Number.isNaN(price) || price < 0 ? 0 : price,
+      };
+    })
+    .filter((m) => m.name.length > 0);
+}
+
+export function computeRabMaterialsTotal(materials?: RabProductionMaterial[]): number {
+  if (!materials || materials.length === 0) return 0;
+  return materials.reduce(
+    (sum, m) => sum + Math.max(0, Number(m.quantity || 0)) * Math.max(0, Number(m.unit_price || 0)),
+    0
+  );
 }
 
 export function parseRabTimelineMeta(notes: string | null | undefined): {
   cleanNotes: string;
-  meta: RabTimelineMeta;
+  meta: RabTimelineMeta & { materials: RabProductionMaterial[] };
 } {
   const raw = notes || '';
   const idx = raw.indexOf(RAB_META_MARKER);
-  const defaultMeta: RabTimelineMeta = {
+  const defaultMeta: RabTimelineMeta & { materials: RabProductionMaterial[] } = {
     start_date: '',
     target_date: '',
     progress: 0,
     status: ProjectMilestoneStatus.BELUM_MULAI,
+    materials: [],
   };
 
   if (idx === -1) {
@@ -64,6 +95,7 @@ export function parseRabTimelineMeta(notes: string | null | undefined): {
         target_date: typeof parsed.target_date === 'string' ? parsed.target_date : '',
         progress,
         status,
+        materials: sanitizeRabMaterials(parsed.materials),
       },
     };
   } catch {
@@ -83,12 +115,14 @@ export function serializeRabTimelineMeta(
       : normalizedProgress > 0 && meta.status === ProjectMilestoneStatus.BELUM_MULAI
         ? ProjectMilestoneStatus.BERJALAN
         : meta.status;
+  const cleanMaterials = sanitizeRabMaterials(meta.materials);
 
   const hasCustomMeta =
     Boolean(meta.start_date) ||
     Boolean(meta.target_date) ||
     normalizedProgress > 0 ||
-    normalizedStatus !== ProjectMilestoneStatus.BELUM_MULAI;
+    normalizedStatus !== ProjectMilestoneStatus.BELUM_MULAI ||
+    cleanMaterials.length > 0;
 
   if (!hasCustomMeta) {
     return trimmedNotes;
@@ -99,6 +133,7 @@ export function serializeRabTimelineMeta(
     target_date: meta.target_date || '',
     progress: normalizedProgress,
     status: normalizedStatus,
+    ...(cleanMaterials.length > 0 ? { materials: cleanMaterials } : {}),
   });
 
   return trimmedNotes

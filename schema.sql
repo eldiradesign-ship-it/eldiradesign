@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS public.project_rab_items (
 CREATE INDEX IF NOT EXISTS idx_project_rab_items_project_id ON public.project_rab_items(project_id);
 
 -- ==============================================================================
--- 3. TABEL WORKER PAYMENTS (JASA TUKANG BORONGAN)
+-- 3. TABEL WORKER PAYMENTS (JASA TUKANG BORONGAN & HARIAN)
 -- ==============================================================================
 CREATE TABLE IF NOT EXISTS public.worker_payments (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -143,7 +143,24 @@ CREATE INDEX IF NOT EXISTS idx_material_usage_stock_id ON public.material_usage(
 CREATE INDEX IF NOT EXISTS idx_material_usage_date ON public.material_usage(usage_date DESC);
 
 -- ==============================================================================
--- 8. TRIGGER OTOMATIS UPDATED_AT
+-- 8. TABEL PRODUCTION MATERIALS (DATABASE BAHAN PRODUKSI)
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS public.production_materials (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'Material Bangunan',
+  unit TEXT NOT NULL DEFAULT 'pcs',
+  unit_price NUMERIC(15, 2) NOT NULL DEFAULT 0 CHECK (unit_price >= 0),
+  notes TEXT NOT NULL DEFAULT '',
+  created_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_production_materials_name ON public.production_materials(name);
+
+-- ==============================================================================
+-- 9. TRIGGER OTOMATIS UPDATED_AT
 -- ==============================================================================
 CREATE OR REPLACE FUNCTION public.set_updated_at()
 RETURNS TRIGGER AS $$
@@ -168,8 +185,13 @@ CREATE TRIGGER trg_warehouse_stock_updated_at
   BEFORE UPDATE ON public.warehouse_stock
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
+DROP TRIGGER IF EXISTS trg_production_materials_updated_at ON public.production_materials;
+CREATE TRIGGER trg_production_materials_updated_at
+  BEFORE UPDATE ON public.production_materials
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
 -- ==============================================================================
--- 9. AKTIFKAN ROW LEVEL SECURITY (RLS) UNTUK SEMUA TABEL
+-- 10. AKTIFKAN ROW LEVEL SECURITY (RLS) UNTUK SEMUA TABEL
 -- Hanya pengguna yang sudah login (authenticated) yang diizinkan membaca & mengubah data.
 -- ==============================================================================
 ALTER TABLE public.projects ENABLE ROW LEVEL SECURITY;
@@ -179,6 +201,7 @@ ALTER TABLE public.suppliers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.purchases ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.warehouse_stock ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.material_usage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.production_materials ENABLE ROW LEVEL SECURITY;
 
 -- Kebijakan RLS untuk: projects
 DROP POLICY IF EXISTS "Authenticated users full access on projects" ON public.projects;
@@ -232,6 +255,14 @@ CREATE POLICY "Authenticated users full access on warehouse_stock"
 DROP POLICY IF EXISTS "Authenticated users full access on material_usage" ON public.material_usage;
 CREATE POLICY "Authenticated users full access on material_usage"
   ON public.material_usage FOR ALL
+  TO authenticated
+  USING (auth.uid() IS NOT NULL)
+  WITH CHECK (auth.uid() IS NOT NULL);
+
+-- Kebijakan RLS untuk: production_materials
+DROP POLICY IF EXISTS "Authenticated users full access on production_materials" ON public.production_materials;
+CREATE POLICY "Authenticated users full access on production_materials"
+  ON public.production_materials FOR ALL
   TO authenticated
   USING (auth.uid() IS NOT NULL)
   WITH CHECK (auth.uid() IS NOT NULL);

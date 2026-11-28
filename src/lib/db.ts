@@ -2,6 +2,7 @@ import { todayISODate } from './format';
 import { extractErrorMessage, getSupabaseClient } from './supabase';
 import {
   MaterialUsage,
+  ProductionMaterial,
   Project,
   ProjectRabItem,
   Purchase,
@@ -29,6 +30,7 @@ interface LocalDbStore {
   purchases: Purchase[];
   warehouse_stock: WarehouseStock[];
   material_usage: MaterialUsage[];
+  production_materials: ProductionMaterial[];
 }
 
 interface LocalAuthAccount {
@@ -70,6 +72,7 @@ function readLocalDb(): LocalDbStore {
         purchases: parsed.purchases || [],
         warehouse_stock: parsed.warehouse_stock || [],
         material_usage: parsed.material_usage || [],
+        production_materials: parsed.production_materials || [],
       };
     }
   } catch {
@@ -83,6 +86,7 @@ function readLocalDb(): LocalDbStore {
     purchases: [],
     warehouse_stock: [],
     material_usage: [],
+    production_materials: [],
   };
 }
 
@@ -155,7 +159,9 @@ export async function signInAccount(email: string, password: string): Promise<Ap
   const users = readLocalUsers();
   const existing = users.find((u) => u.email === cleanEmail);
   if (!existing) {
-    throw new Error('Akun lokal belum terdaftar. Silakan klik tab "Daftar Akun" atau gunakan "Masuk Mode Lokal".');
+    throw new Error(
+      'Akun tidak ditemukan di Mode Lokal browser ini. Jika ingin login dengan akun cloud dari komputer lain, hubungkan Supabase Cloud lewat "Pengaturan Koneksi" atau buka Link 1-Klik terlebih dahulu.'
+    );
   }
   const hashed = await hashPassword(password, existing.salt);
   if (hashed !== existing.passwordHash) {
@@ -234,16 +240,29 @@ export async function signOutAccount(): Promise<void> {
 // DATA OPERATIONS (SUPABASE OR LOCAL MODE)
 // ============================================================================
 
+function isMissingTableError(err: unknown): boolean {
+  const msg = extractErrorMessage(err, '').toLowerCase();
+  return (
+    msg.includes('relation') ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache') ||
+    msg.includes('42p01') ||
+    msg.includes('pgrst205')
+  );
+}
+
 export async function fetchAllAppData(): Promise<{
   projects: Project[];
   suppliers: Supplier[];
   purchases: Purchase[];
   warehouseStock: WarehouseStock[];
   materialUsage: MaterialUsage[];
+  productionMaterials: ProductionMaterial[];
+  materialsUsingLocalFallback: boolean;
 }> {
   const client = getSupabaseClient();
   if (client) {
-    const [projRes, supRes, purRes, stockRes, usageRes] = await Promise.all([
+    const [projRes, supRes, purRes, stockRes, usageRes, matRes] = await Promise.all([
       client.from('projects').select('*').order('created_at', { ascending: false }),
       client.from('suppliers').select('*').order('name', { ascending: true }),
       client
@@ -257,11 +276,29 @@ export async function fetchAllAppData(): Promise<{
         .select('*, project:projects(id, name)')
         .order('usage_date', { ascending: false })
         .order('created_at', { ascending: false }),
+      client.from('production_materials').select('*').order('name', { ascending: true }),
     ]);
 
     const firstError =
       projRes.error || supRes.error || purRes.error || stockRes.error || usageRes.error;
     if (firstError) throw firstError;
+
+    let productionMaterials: ProductionMaterial[] = [];
+    let materialsUsingLocalFallback = false;
+
+    if (matRes.error) {
+      if (isMissingTableError(matRes.error)) {
+        const localDb = readLocalDb();
+        productionMaterials = [...localDb.production_materials].sort((a, b) =>
+          a.name.localeCompare(b.name)
+        );
+        materialsUsingLocalFallback = true;
+      } else {
+        throw matRes.error;
+      }
+    } else {
+      productionMaterials = (matRes.data || []) as ProductionMaterial[];
+    }
 
     return {
       projects: (projRes.data || []) as Project[],
@@ -269,6 +306,8 @@ export async function fetchAllAppData(): Promise<{
       purchases: (purRes.data || []) as Purchase[],
       warehouseStock: (stockRes.data || []) as WarehouseStock[],
       materialUsage: (usageRes.data || []) as MaterialUsage[],
+      productionMaterials,
+      materialsUsingLocalFallback,
     };
   }
 
@@ -304,6 +343,10 @@ export async function fetchAllAppData(): Promise<{
     purchases,
     warehouseStock: [...db.warehouse_stock].sort((a, b) => a.item_name.localeCompare(b.item_name)),
     materialUsage,
+    productionMaterials: [...db.production_materials].sort((a, b) =>
+      a.name.localeCompare(b.name)
+    ),
+    materialsUsingLocalFallback: false,
   };
 }
 
@@ -466,7 +509,12 @@ export async function createWorkerPaymentRecord(
 
 export async function updateWorkerPaymentRecord(
   id: string,
-  payload: Pick<WorkerPayment, 'total_paid' | 'payment_status' | 'payment_history'>
+  payload: Partial<
+    Pick<
+      WorkerPayment,
+      'worker_name' | 'work_scope' | 'contract_value' | 'total_paid' | 'payment_status' | 'payment_history'
+    >
+  >
 ): Promise<void> {
   const client = getSupabaseClient();
   if (client) {
@@ -920,3 +968,131 @@ export async function recordMaterialUsageTransaction(params: {
 
   writeLocalDb(db);
 }
+
+// --- PRODUCTION MATERIALS DATABASE ---
+export async function saveProductionMaterialRecord(
+  editingId: string | null,
+  payload: Omit<ProductionMaterial, 'id' | 'created_by' | 'created_at' | 'updated_at'>,
+  userId: string
+): Promise<ProductionMaterial> {
+  const client = getSupabaseClient();
+  if (client) {
+    if (editingId) {
+      const { data, error } = await client
+        .from('production_materials')
+        .update(payload)
+        .eq('id', editingId)
+        .select()
+        .single();
+      if (!error && data) return data as ProductionMaterial;
+      if (error && !isMissingTableError(error)) throw error;
+    } else {
+      const { data, error } = await client
+        .from('production_materials')
+        .insert({ ...payload, created_by: userId })
+        .select()
+        .single();
+      if (!error && data) return data as ProductionMaterial;
+      if (error && !isMissingTableError(error)) throw error;
+    }
+  }
+
+  const db = readLocalDb();
+  const now = new Date().toISOString();
+  if (editingId) {
+    let updated: ProductionMaterial | null = null;
+    db.production_materials = db.production_materials.map((m) => {
+      if (m.id === editingId) {
+        updated = { ...m, ...payload, updated_at: now };
+        return updated;
+      }
+      return m;
+    });
+    if (!updated) {
+      updated = {
+        ...payload,
+        id: editingId,
+        created_by: userId,
+        created_at: now,
+        updated_at: now,
+      };
+      db.production_materials.push(updated);
+    }
+    writeLocalDb(db);
+    return updated;
+  }
+
+  const created: ProductionMaterial = {
+    ...payload,
+    id: generateId(),
+    created_by: userId,
+    created_at: now,
+    updated_at: now,
+  };
+  db.production_materials.push(created);
+  writeLocalDb(db);
+  return created;
+}
+
+export async function deleteProductionMaterialRecord(id: string): Promise<void> {
+  const client = getSupabaseClient();
+  if (client) {
+    const { error } = await client.from('production_materials').delete().eq('id', id);
+    if (!error) return;
+    if (!isMissingTableError(error)) throw error;
+  }
+
+  const db = readLocalDb();
+  db.production_materials = db.production_materials.filter((m) => m.id !== id);
+  writeLocalDb(db);
+}
+
+export function getLocalFallbackProductionMaterials(): ProductionMaterial[] {
+  return readLocalDb().production_materials;
+}
+
+export async function syncLocalFallbackMaterialsToCloud(userId: string): Promise<number> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Aplikasi belum terhubung ke Supabase Cloud.');
+  }
+
+  const db = readLocalDb();
+  const localItems = db.production_materials;
+  if (localItems.length === 0) return 0;
+
+  const { data: existingData, error: fetchErr } = await client
+    .from('production_materials')
+    .select('name, unit');
+  if (fetchErr) throw fetchErr;
+
+  const existingKeys = new Set(
+    (existingData || []).map(
+      (item: { name: string; unit: string }) =>
+        `${item.name.trim().toLowerCase()}__${item.unit.trim().toLowerCase()}`
+    )
+  );
+
+  const toInsert = localItems
+    .filter(
+      (m) => !existingKeys.has(`${m.name.trim().toLowerCase()}__${m.unit.trim().toLowerCase()}`)
+    )
+    .map((m) => ({
+      name: m.name.trim(),
+      category: m.category || 'Material Bangunan',
+      unit: m.unit.trim() || 'pcs',
+      unit_price: Number(m.unit_price || 0),
+      notes: m.notes || '',
+      created_by: userId,
+    }));
+
+  if (toInsert.length > 0) {
+    const { error: insertErr } = await client.from('production_materials').insert(toInsert);
+    if (insertErr) throw insertErr;
+  }
+
+  db.production_materials = [];
+  writeLocalDb(db);
+  return toInsert.length;
+}
+

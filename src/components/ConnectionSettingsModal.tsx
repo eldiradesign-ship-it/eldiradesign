@@ -28,12 +28,53 @@ interface ConnectionSettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   onConfigUpdated: () => void;
+  initialTab?: 'config' | 'sql';
 }
+
+const PRODUCTION_MATERIALS_SQL = `-- SQL Tambahan Khusus Tabel production_materials (Aman dijalankan pada database yang sudah aktif)
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+CREATE TABLE IF NOT EXISTS public.production_materials (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'Material Bangunan',
+  unit TEXT NOT NULL DEFAULT 'pcs',
+  unit_price NUMERIC(15, 2) NOT NULL DEFAULT 0 CHECK (unit_price >= 0),
+  notes TEXT NOT NULL DEFAULT '',
+  created_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_production_materials_name ON public.production_materials(name);
+
+CREATE OR REPLACE FUNCTION public.set_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = NOW();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_production_materials_updated_at ON public.production_materials;
+CREATE TRIGGER trg_production_materials_updated_at
+  BEFORE UPDATE ON public.production_materials
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+ALTER TABLE public.production_materials ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Authenticated users full access on production_materials" ON public.production_materials;
+CREATE POLICY "Authenticated users full access on production_materials"
+  ON public.production_materials FOR ALL
+  TO authenticated
+  USING (auth.uid() IS NOT NULL)
+  WITH CHECK (auth.uid() IS NOT NULL);`;
 
 export function ConnectionSettingsModal({
   isOpen,
   onClose,
   onConfigUpdated,
+  initialTab = 'config',
 }: ConnectionSettingsModalProps) {
   const { showToast } = useToast();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -43,9 +84,11 @@ export function ConnectionSettingsModal({
   const [source, setSource] = useState<'env' | 'manual' | 'none'>('none');
   const [activeMode, setActiveMode] = useState<'supabase' | 'local'>('local');
   const [testing, setTesting] = useState(false);
-  const [activeTab, setActiveTab] = useState<'config' | 'sql'>('config');
+  const [activeTab, setActiveTab] = useState<'config' | 'sql'>(initialTab);
+  const [sqlMode, setSqlMode] = useState<'materials' | 'full'>('materials');
   const [copiedSql, setCopiedSql] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedEnv, setCopiedEnv] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -54,8 +97,8 @@ export function ConnectionSettingsModal({
     setAnonKey(cfg.anonKey);
     setSource(cfg.source);
     setActiveMode(cfg.activeMode);
-    setActiveTab('config');
-  }, [isOpen]);
+    setActiveTab(initialTab);
+  }, [isOpen, initialTab]);
 
   if (!isOpen) return null;
 
@@ -131,11 +174,32 @@ export function ConnectionSettingsModal({
       showToast(
         'success',
         'Link Koneksi 1-Klik Disalin',
-        'Simpan/buka link ini di browser atau perangkat lain untuk terhubung otomatis tanpa mengetik ulang.'
+        'Simpan/buka link ini di komputer lain untuk terhubung otomatis tanpa mengetik ulang.'
       );
       window.setTimeout(() => setCopiedLink(false), 3000);
     } catch {
       showToast('error', 'Gagal Menyalin Link', 'Browser membatasi akses clipboard.');
+    }
+  };
+
+  const handleCopyEnvText = async () => {
+    const validationErr = validateSupabaseInputs(url, anonKey);
+    if (validationErr) {
+      showToast('error', 'Belum Bisa Salin .env', validationErr);
+      return;
+    }
+    try {
+      const envContent = `VITE_SUPABASE_URL=${url.trim()}\nVITE_SUPABASE_ANON_KEY=${anonKey.trim()}`;
+      await navigator.clipboard.writeText(envContent);
+      setCopiedEnv(true);
+      showToast(
+        'success',
+        'Format .env Disalin',
+        'Tempel di Environment Variables Vercel / hosting lalu lakukan Redeploy agar semua komputer otomatis terhubung.'
+      );
+      window.setTimeout(() => setCopiedEnv(false), 3000);
+    } catch {
+      showToast('error', 'Gagal Menyalin', 'Browser membatasi akses clipboard.');
     }
   };
 
@@ -155,7 +219,7 @@ export function ConnectionSettingsModal({
       }
       if (parsed.url) setUrl(parsed.url);
       if (parsed.anonKey) setAnonKey(parsed.anonKey);
-      showToast('success', 'Kredensial Terbaca', 'Klik "Simpan & Uji Koneksi" untuk mengaktifkan.');
+      showToast('success', 'Kredensial Terbaca', 'Klik "Simpan & Hubungkan" untuk mengaktifkan.');
     } catch {
       showToast('error', 'Gagal Membaca File', 'Pastikan file berformat teks (.env / .txt / .json).');
     } finally {
@@ -163,11 +227,19 @@ export function ConnectionSettingsModal({
     }
   };
 
+  const activeSqlText = sqlMode === 'materials' ? PRODUCTION_MATERIALS_SQL : schemaSql;
+
   const handleCopySql = async () => {
     try {
-      await navigator.clipboard.writeText(schemaSql);
+      await navigator.clipboard.writeText(activeSqlText);
       setCopiedSql(true);
-      showToast('success', 'SQL Disalin', 'Skema database & RLS siap ditempel ke SQL Editor Supabase.');
+      showToast(
+        'success',
+        'SQL Disalin',
+        sqlMode === 'materials'
+          ? 'Tempel di Supabase Dashboard → SQL Editor → New Query → Run.'
+          : 'Skema lengkap 8 tabel siap dijalankan di SQL Editor Supabase.'
+      );
       window.setTimeout(() => setCopiedSql(false), 2500);
     } catch {
       showToast('error', 'Gagal Menyalin', 'Silakan salin manual dari kotak SQL atau file schema.sql.');
@@ -221,7 +293,7 @@ export function ConnectionSettingsModal({
                 : 'border-transparent text-slate-600 hover:text-slate-900'
             }`}
           >
-            Kredensial &amp; Koneksi 1-Klik
+            Kredensial &amp; Akses Multi-Perangkat
           </button>
           <button
             type="button"
@@ -262,14 +334,24 @@ export function ConnectionSettingsModal({
                 )}
 
                 {url && anonKey && (
-                  <button
-                    type="button"
-                    onClick={handleCopyOneClickLink}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 cursor-pointer"
-                  >
-                    {copiedLink ? <Check className="h-3.5 w-3.5" /> : <Link2 className="h-3.5 w-3.5" />}
-                    <span>{copiedLink ? 'Link Disalin' : 'Salin Link 1-Klik'}</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleCopyOneClickLink}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 cursor-pointer"
+                    >
+                      {copiedLink ? <Check className="h-3.5 w-3.5" /> : <Link2 className="h-3.5 w-3.5" />}
+                      <span>{copiedLink ? 'Link Disalin' : 'Salin Link 1-Klik'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCopyEnvText}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      {copiedEnv ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
+                      <span>{copiedEnv ? 'Env Disalin' : 'Salin Format .env'}</span>
+                    </button>
+                  </>
                 )}
               </div>
 
@@ -298,7 +380,23 @@ export function ConnectionSettingsModal({
             {isEnvLocked && (
               <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900">
                 Aplikasi membaca <code className="font-mono font-semibold">VITE_SUPABASE_URL</code> dan{' '}
-                <code className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</code> dari environment variable.
+                <code className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</code> dari environment variable. Semua komputer otomatis terhubung ke database yang sama.
+              </div>
+            )}
+
+            {!isEnvLocked && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 space-y-1">
+                <p className="font-semibold text-slate-900">
+                  Agar bisa login dengan username &amp; password yang sama di komputer lain:
+                </p>
+                <p>
+                  1. <strong>Cara Permanen (Vercel/Hosting):</strong> Klik <em>Salin Format .env</em> lalu pasang{' '}
+                  <code className="font-mono text-[11px]">VITE_SUPABASE_URL</code> &amp;{' '}
+                  <code className="font-mono text-[11px]">VITE_SUPABASE_ANON_KEY</code> di Environment Variables hosting, lalu Redeploy.
+                </p>
+                <p>
+                  2. <strong>Cara Cepat (Tanpa Redeploy):</strong> Klik <em>Salin Link 1-Klik</em>, lalu buka link tersebut di komputer baru sebelum login.
+                </p>
               </div>
             )}
 
@@ -374,22 +472,57 @@ export function ConnectionSettingsModal({
           </form>
         ) : (
           <div className="p-6 flex flex-col gap-3 overflow-hidden flex-1">
-            <div className="flex items-center justify-between gap-4">
-              <p className="text-xs text-slate-600">
-                Salin SQL ini dan jalankan di menu <strong>SQL Editor</strong> pada dashboard Supabase Anda untuk
-                membuat 7 tabel beserta kebijakan RLS.
+            <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-950 space-y-1">
+              <p className="font-semibold">Cara Menjalankan SQL di Supabase:</p>
+              <p>
+                1. Pilih jenis SQL di bawah lalu klik <strong>Salin SQL</strong>.
               </p>
+              <p>
+                2. Buka <strong>Supabase Dashboard → SQL Editor → New Query</strong>, tempel (Paste), lalu klik <strong>Run</strong>.
+              </p>
+              <p>
+                3. Kembali ke aplikasi dan klik <strong>Muat Ulang</strong> di pojok kanan atas.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setSqlMode('materials')}
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    sqlMode === 'materials'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Khusus Tabel production_materials
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSqlMode('full')}
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    sqlMode === 'full'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  SQL Lengkap (8 Tabel)
+                </button>
+              </div>
+
               <button
                 type="button"
                 onClick={handleCopySql}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 shrink-0 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 shrink-0 transition-colors cursor-pointer"
               >
                 {copiedSql ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                {copiedSql ? 'Tersalin' : 'Salin SQL'}
+                {copiedSql ? 'SQL Tersalin' : 'Salin SQL'}
               </button>
             </div>
-            <pre className="flex-1 overflow-auto rounded-lg border border-slate-200 bg-slate-950 p-4 text-xs font-mono text-slate-100 leading-relaxed max-h-[50vh]">
-              {schemaSql}
+
+            <pre className="flex-1 overflow-auto rounded-lg border border-slate-200 bg-slate-950 p-4 text-xs font-mono text-slate-100 leading-relaxed max-h-[45vh]">
+              {activeSqlText}
             </pre>
           </div>
         )}

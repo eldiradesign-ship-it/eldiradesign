@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowRight, Building2, Database, Lock, Mail, Settings, ShieldCheck } from 'lucide-react';
+import { AlertCircle, ArrowRight, Building2, Database, Lock, Mail, Settings, ShieldCheck } from 'lucide-react';
 import {
   AppSession,
   enterQuickLocalMode,
@@ -113,6 +113,28 @@ export function AuthPage({
             <ShieldCheck className="h-5 w-5 text-blue-700 shrink-0" />
           </div>
 
+          {!isSupabaseConfigured && (
+            <div className="mb-5 rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-950 space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold">Browser ini belum terhubung ke Supabase Cloud</p>
+                  <p className="text-amber-900 mt-0.5 leading-relaxed">
+                    Jika Anda ingin login memakai akun &amp; database yang sama dari komputer lain, hubungkan Supabase terlebih dahulu (atau buka Link 1-Klik dari komputer utama).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenConnectionSettings}
+                className="inline-flex items-center gap-1.5 rounded-md bg-amber-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-800 cursor-pointer"
+              >
+                <Database className="h-3.5 w-3.5" />
+                <span>Hubungkan Supabase Sekarang</span>
+              </button>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1 mb-5">
             <button
               type="button"
@@ -186,8 +208,12 @@ export function AuthPage({
               {loading
                 ? 'Memproses...'
                 : mode === 'login'
-                  ? 'Masuk ke Dashboard'
-                  : 'Buat Akun'}
+                  ? isSupabaseConfigured
+                    ? 'Masuk ke Supabase Cloud'
+                    : 'Masuk (Mode Lokal Browser)'
+                  : isSupabaseConfigured
+                    ? 'Buat Akun Cloud'
+                    : 'Buat Akun Lokal'}
             </button>
           </form>
 

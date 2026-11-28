@@ -1,0 +1,447 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Boxes, ExternalLink, Plus, Trash2, X } from 'lucide-react';
+import { saveProductionMaterialRecord } from '../lib/db';
+import { formatNumber, formatRupiah } from '../lib/format';
+import { computeRabMaterialsTotal, parseRabTimelineMeta } from '../lib/timeline';
+import { extractErrorMessage } from '../lib/supabase';
+import {
+  ProductionMaterial,
+  ProjectRabItem,
+  RabProductionMaterial,
+} from '../types/database';
+import { useToast } from './Toast';
+
+interface RabMaterialsModalProps {
+  rabItem: ProjectRabItem | null;
+  productionMaterials: ProductionMaterial[];
+  userId: string;
+  onClose: () => void;
+  onSaveMaterials: (
+    rabItem: ProjectRabItem,
+    materials: RabProductionMaterial[],
+    syncUnitPrice?: number
+  ) => Promise<void>;
+  onReloadAll: () => Promise<void>;
+  onOpenMaterialsPage: () => void;
+}
+
+export function RabMaterialsModal({
+  rabItem,
+  productionMaterials,
+  userId,
+  onClose,
+  onSaveMaterials,
+  onReloadAll,
+  onOpenMaterialsPage,
+}: RabMaterialsModalProps) {
+  const { showToast } = useToast();
+  const [materials, setMaterials] = useState<RabProductionMaterial[]>([]);
+  const [saving, setSaving] = useState(false);
+
+  // Quick Add Row State
+  const [selectedDbId, setSelectedDbId] = useState('');
+  const [customName, setCustomName] = useState('');
+  const [customUnit, setCustomUnit] = useState('pcs');
+  const [customQty, setCustomQty] = useState('1');
+  const [customPrice, setCustomPrice] = useState('');
+  const [savingToDb, setSavingToDb] = useState(false);
+
+  useEffect(() => {
+    if (!rabItem) return;
+    const { meta } = parseRabTimelineMeta(rabItem.notes);
+    setMaterials(meta.materials || []);
+    setSelectedDbId('');
+    setCustomName('');
+    setCustomUnit('pcs');
+    setCustomQty('1');
+    setCustomPrice('');
+  }, [rabItem]);
+
+  const totalMaterialsCost = useMemo(() => computeRabMaterialsTotal(materials), [materials]);
+
+  if (!rabItem) return null;
+
+  const volumeNum = Math.max(0.01, Number(rabItem.volume || 1));
+  const unitPriceFromMaterials = Math.round(totalMaterialsCost / volumeNum);
+
+  const handleSelectDbMaterial = (matId: string) => {
+    setSelectedDbId(matId);
+    const found = productionMaterials.find((m) => m.id === matId);
+    if (found) {
+      setCustomName(found.name);
+      setCustomUnit(found.unit || 'pcs');
+      setCustomPrice(String(found.unit_price));
+    }
+  };
+
+  const handleAddMaterialRow = () => {
+    const cleanName = customName.trim();
+    const qty = parseFloat(customQty || '0');
+    const price = parseFloat(customPrice || '0');
+
+    if (!cleanName) {
+      showToast('error', 'Nama Bahan Kosong', 'Pilih bahan dari database atau ketik nama bahan.');
+      return;
+    }
+    if (Number.isNaN(qty) || qty <= 0) {
+      showToast('error', 'Jumlah Tidak Valid', 'Jumlah kebutuhan bahan harus lebih dari 0.');
+      return;
+    }
+    if (Number.isNaN(price) || price < 0) {
+      showToast('error', 'Harga Tidak Valid', 'Harga bahan harus berupa angka positif.');
+      return;
+    }
+
+    const nextEntry: RabProductionMaterial = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      material_id: selectedDbId || null,
+      name: cleanName,
+      unit: customUnit.trim() || 'pcs',
+      quantity: qty,
+      unit_price: price,
+    };
+
+    setMaterials((prev) => [...prev, nextEntry]);
+    setSelectedDbId('');
+    setCustomName('');
+    setCustomUnit('pcs');
+    setCustomQty('1');
+    setCustomPrice('');
+  };
+
+  const handleQuickSaveToMasterDb = async () => {
+    const cleanName = customName.trim();
+    const price = parseFloat(customPrice || '0');
+    if (!cleanName || Number.isNaN(price) || price < 0) {
+      showToast('error', 'Data Belum Lengkap', 'Isi nama bahan dan harga satuan terlebih dahulu.');
+      return;
+    }
+    setSavingToDb(true);
+    try {
+      const created = await saveProductionMaterialRecord(
+        null,
+        {
+          name: cleanName,
+          category: 'Material Bangunan',
+          unit: customUnit.trim() || 'pcs',
+          unit_price: price,
+          notes: 'Ditambahkan cepat dari Item RAB',
+        },
+        userId
+      );
+      setSelectedDbId(created.id);
+      showToast('success', 'Tersimpan ke Database Bahan', `${created.name} siap dipakai ulang.`);
+      await onReloadAll();
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Gagal menyimpan ke database bahan.');
+      showToast('error', 'Gagal Menyimpan', msg);
+    } finally {
+      setSavingToDb(false);
+    }
+  };
+
+  const handleUpdateRow = (
+    rowId: string,
+    patch: Partial<Pick<RabProductionMaterial, 'quantity' | 'unit_price' | 'unit' | 'name'>>
+  ) => {
+    setMaterials((prev) => prev.map((m) => (m.id === rowId ? { ...m, ...patch } : m)));
+  };
+
+  const handleRemoveRow = (rowId: string) => {
+    setMaterials((prev) => prev.filter((m) => m.id !== rowId));
+  };
+
+  const handleSave = async (applyToUnitPrice: boolean) => {
+    setSaving(true);
+    try {
+      await onSaveMaterials(
+        rabItem,
+        materials,
+        applyToUnitPrice ? unitPriceFromMaterials : undefined
+      );
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="w-full max-w-3xl rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden flex flex-col max-h-[90vh]">
+        {/* Header */}
+        <div className="flex items-start justify-between border-b border-slate-200 px-6 py-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <Boxes className="h-4 w-4 text-blue-700" />
+              <h3 className="text-base font-semibold text-slate-900">
+                Bahan-Bahan Produksi Item RAB
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              <strong className="text-slate-700">{rabItem.item_name}</strong> · Vol:{' '}
+              {formatNumber(rabItem.volume)} {rabItem.unit} · Anggaran RAB:{' '}
+              <span className="font-mono font-semibold text-slate-700">
+                {formatRupiah(rabItem.total_price)}
+              </span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Tutup modal"
+            className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="p-6 space-y-5 overflow-y-auto flex-1">
+          {/* Quick Add Material Bar */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-slate-800">
+                Tambah Bahan Produksi ke Item Ini
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenMaterialsPage();
+                }}
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline cursor-pointer"
+              >
+                <span>Buka Database Bahan Produksi</span>
+                <ExternalLink className="h-3 w-3" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+              <div className="sm:col-span-4">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Pilih dari Database Bahan
+                </label>
+                <select
+                  value={selectedDbId}
+                  onChange={(e) => handleSelectDbMaterial(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs focus:border-blue-700 focus:outline-none"
+                >
+                  <option value="">-- Pilih / Ketik Manual --</option>
+                  {productionMaterials.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({formatRupiah(m.unit_price)}/{m.unit})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Nama Bahan
+                </label>
+                <input
+                  type="text"
+                  value={customName}
+                  onChange={(e) => {
+                    setCustomName(e.target.value);
+                    if (selectedDbId) setSelectedDbId('');
+                  }}
+                  placeholder="Nama bahan"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-1">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">Qty</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={customQty}
+                  onChange={(e) => setCustomQty(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-2 text-xs font-mono focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-1">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">Satuan</label>
+                <input
+                  type="text"
+                  value={customUnit}
+                  onChange={(e) => setCustomUnit(e.target.value)}
+                  placeholder="pcs"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-2 text-xs focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Harga Satuan (Rp)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  value={customPrice}
+                  onChange={(e) => setCustomPrice(e.target.value)}
+                  placeholder="0"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-mono focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-1">
+                <button
+                  type="button"
+                  onClick={handleAddMaterialRow}
+                  className="w-full inline-flex items-center justify-center rounded-lg bg-blue-700 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
+                  title="Tambahkan bahan ke daftar"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {!selectedDbId && customName.trim() && customPrice !== '' && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleQuickSaveToMasterDb}
+                  disabled={savingToDb}
+                  className="text-[11px] font-medium text-blue-700 hover:underline cursor-pointer"
+                >
+                  {savingToDb
+                    ? 'Menyimpan...'
+                    : '+ Simpan bahan ini ke Database Bahan Produksi'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* List of Materials on this RAB Item */}
+          <div className="rounded-xl border border-slate-200 overflow-hidden">
+            {materials.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                Belum ada bahan produksi yang diinput untuk item ini. Pilih bahan dari database di atas untuk menambahkan.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 font-medium">
+                      <th className="py-2.5 px-3">Nama Bahan</th>
+                      <th className="py-2.5 px-3 w-24 text-right">Jumlah</th>
+                      <th className="py-2.5 px-3 w-20 text-center">Satuan</th>
+                      <th className="py-2.5 px-3 w-32 text-right">Harga Satuan</th>
+                      <th className="py-2.5 px-3 text-right">Subtotal</th>
+                      <th className="py-2.5 px-3 w-12 text-right"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {materials.map((m) => (
+                      <tr key={m.id}>
+                        <td className="py-2.5 px-3 font-medium text-slate-900">{m.name}</td>
+                        <td className="py-2 px-3">
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={m.quantity}
+                            onChange={(e) =>
+                              handleUpdateRow(m.id, {
+                                quantity: Math.max(0, parseFloat(e.target.value) || 0),
+                              })
+                            }
+                            className="w-full rounded border border-slate-200 px-2 py-1 text-right font-mono focus:border-blue-700 focus:outline-none"
+                          />
+                        </td>
+                        <td className="py-2 px-3 text-center text-slate-600">{m.unit}</td>
+                        <td className="py-2 px-3">
+                          <input
+                            type="number"
+                            min="0"
+                            value={m.unit_price}
+                            onChange={(e) =>
+                              handleUpdateRow(m.id, {
+                                unit_price: Math.max(0, parseFloat(e.target.value) || 0),
+                              })
+                            }
+                            className="w-full rounded border border-slate-200 px-2 py-1 text-right font-mono focus:border-blue-700 focus:outline-none"
+                          />
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-semibold text-slate-900 tabular-nums">
+                          {formatRupiah(m.quantity * m.unit_price)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveRow(m.id)}
+                            aria-label={`Hapus ${m.name}`}
+                            className="p-1 text-slate-400 hover:text-red-700 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t border-slate-200 bg-slate-50 font-semibold">
+                      <td colSpan={4} className="py-2.5 px-3 text-right text-slate-700">
+                        Total Biaya Bahan Produksi ({materials.length} bahan)
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-900 tabular-nums">
+                        {formatRupiah(totalMaterialsCost)}
+                      </td>
+                      <td />
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div className="border-t border-slate-200 bg-slate-50 px-6 py-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-slate-600 tabular-nums">
+            Total Bahan: <strong className="text-slate-900 font-mono">{formatRupiah(totalMaterialsCost)}</strong>
+            {rabItem.volume > 0 && (
+              <span className="ml-2 text-slate-500">
+                (≈ {formatRupiah(unitPriceFromMaterials)} / {rabItem.unit})
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              Batal
+            </button>
+            {materials.length > 0 && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleSave(true)}
+                className="rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-60 cursor-pointer"
+              >
+                Simpan &amp; Terapkan ke Harga Satuan RAB
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => handleSave(false)}
+              className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
+            >
+              {saving ? 'Menyimpan...' : 'Simpan Bahan Item'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

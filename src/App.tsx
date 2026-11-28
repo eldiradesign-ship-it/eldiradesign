@@ -5,6 +5,7 @@ import { ConnectionSettingsModal } from './components/ConnectionSettingsModal';
 import { DashboardView } from './components/DashboardView';
 import { GudangModule } from './components/GudangModule';
 import { Layout } from './components/Layout';
+import { ProductionMaterialsModule } from './components/ProductionMaterialsModule';
 import { ProjectsModule } from './components/ProjectsModule';
 import { PurchasingModule } from './components/PurchasingModule';
 import { ToastProvider, useToast } from './components/Toast';
@@ -24,6 +25,7 @@ import {
 import {
   AppModule,
   MaterialUsage,
+  ProductionMaterial,
   Project,
   Purchase,
   Supplier,
@@ -36,6 +38,12 @@ function AppShell() {
   const [session, setSession] = useState<AppSession | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [connModalOpen, setConnModalOpen] = useState(false);
+  const [connModalInitialTab, setConnModalInitialTab] = useState<'config' | 'sql'>('config');
+
+  const openConnectionModal = (tab: 'config' | 'sql' = 'config') => {
+    setConnModalInitialTab(tab);
+    setConnModalOpen(true);
+  };
 
   const [activeModule, setActiveModule] = useState<AppModule>('dashboard');
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
@@ -45,6 +53,8 @@ function AppShell() {
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [warehouseStock, setWarehouseStock] = useState<WarehouseStock[]>([]);
   const [materialUsage, setMaterialUsage] = useState<MaterialUsage[]>([]);
+  const [productionMaterials, setProductionMaterials] = useState<ProductionMaterial[]>([]);
+  const [materialsFallback, setMaterialsFallback] = useState(false);
   const [dataLoading, setDataLoading] = useState(false);
   const [schemaError, setSchemaError] = useState<string | null>(null);
 
@@ -102,6 +112,7 @@ function AppShell() {
         setPurchases([]);
         setWarehouseStock([]);
         setMaterialUsage([]);
+        setProductionMaterials([]);
         setSelectedProjectId(null);
       }
     });
@@ -124,6 +135,8 @@ function AppShell() {
       setPurchases(bundle.purchases);
       setWarehouseStock(bundle.warehouseStock);
       setMaterialUsage(bundle.materialUsage);
+      setProductionMaterials(bundle.productionMaterials);
+      setMaterialsFallback(bundle.materialsUsingLocalFallback);
     } catch (err) {
       const msg = extractErrorMessage(err, 'Gagal memuat data.');
       const lower = msg.toLowerCase();
@@ -157,6 +170,7 @@ function AppShell() {
     setPurchases([]);
     setWarehouseStock([]);
     setMaterialUsage([]);
+    setProductionMaterials([]);
     setSelectedProjectId(null);
     showToast('info', 'Berhasil Keluar', 'Sesi Anda telah diakhiri dengan aman.');
   };
@@ -194,7 +208,7 @@ function AppShell() {
     <>
       {!session ? (
         <AuthPage
-          onOpenConnectionSettings={() => setConnModalOpen(true)}
+          onOpenConnectionSettings={() => openConnectionModal('config')}
           onAuthenticated={(nextSession) => setSession(nextSession)}
           onConfigUpdated={() => setConfigRevision((n) => n + 1)}
           configRevision={configRevision}
@@ -211,7 +225,7 @@ function AppShell() {
           hasSavedSupabaseConfig={supabaseConfig.hasSavedCredentials}
           onQuickConnectSupabase={handleQuickConnectSupabase}
           onLogout={handleLogout}
-          onOpenConnectionSettings={() => setConnModalOpen(true)}
+          onOpenConnectionSettings={() => openConnectionModal('config')}
           onRefreshData={loadAllData}
           refreshing={dataLoading}
           lowStockCount={lowStockCount}
@@ -229,7 +243,7 @@ function AppShell() {
               </div>
               <button
                 type="button"
-                onClick={() => setConnModalOpen(true)}
+                onClick={() => openConnectionModal('sql')}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-amber-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-amber-800 cursor-pointer shrink-0 self-start sm:self-auto"
               >
                 <Database className="h-3.5 w-3.5" />
@@ -254,9 +268,22 @@ function AppShell() {
               projects={projects}
               warehouseStock={warehouseStock}
               materialUsage={materialUsage}
+              productionMaterials={productionMaterials}
               selectedProjectId={selectedProjectId}
               onSelectProject={setSelectedProjectId}
               onReloadAll={loadAllData}
+              onNavigate={setActiveModule}
+              userId={session.user.id}
+            />
+          )}
+
+          {activeModule === 'materials' && (
+            <ProductionMaterialsModule
+              productionMaterials={productionMaterials}
+              warehouseStock={warehouseStock}
+              usingLocalFallback={materialsFallback}
+              onReloadAll={loadAllData}
+              onOpenConnectionSettings={() => openConnectionModal('sql')}
               userId={session.user.id}
             />
           )}
@@ -287,6 +314,7 @@ function AppShell() {
         isOpen={connModalOpen}
         onClose={() => setConnModalOpen(false)}
         onConfigUpdated={() => setConfigRevision((n) => n + 1)}
+        initialTab={connModalInitialTab}
       />
     </>
   );

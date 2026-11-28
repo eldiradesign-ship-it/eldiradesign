@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Boxes,
   Building2,
   FolderKanban,
   LayoutDashboard,
@@ -35,6 +36,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: 'Dashboard Utama', icon: LayoutDashboard },
   { id: 'projects', label: 'Proyek & RAB', icon: FolderKanban },
+  { id: 'materials', label: 'Bahan Produksi', icon: Boxes },
   { id: 'purchasing', label: 'Belanja Bahan', icon: ShoppingCart },
   { id: 'gudang', label: 'Gudang', icon: Package },
 ];

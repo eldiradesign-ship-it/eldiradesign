@@ -125,6 +125,47 @@ export interface WarehouseStock {
   created_at: string;
 }
 
+export enum WorkerType {
+  BORONGAN = 'borongan',
+  HARIAN = 'harian',
+}
+
+export enum AttendanceStatus {
+  HADIR = 'Hadir',
+  SETENGAH_HARI = 'Setengah Hari',
+  LEMBUR = 'Lembur',
+  TIDAK_HADIR = 'Tidak Hadir',
+}
+
+export interface WorkerAttendanceEntry {
+  id: string;
+  date: string;
+  status: AttendanceStatus;
+  overtime_pay: number;
+  notes: string;
+}
+
+export interface ProductionMaterial {
+  id: string;
+  name: string;
+  category: string;
+  unit: string;
+  unit_price: number;
+  notes: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RabProductionMaterial {
+  id: string;
+  material_id: string | null;
+  name: string;
+  unit: string;
+  quantity: number;
+  unit_price: number;
+}
+
 export interface MaterialUsage {
   id: string;
   project_id: string;
@@ -145,5 +186,6 @@ export interface MaterialUsage {
 export type AppModule =
   | 'dashboard'
   | 'projects'
+  | 'materials'
   | 'purchasing'
   | 'gudang';

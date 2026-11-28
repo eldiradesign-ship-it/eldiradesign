@@ -1,24 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Boxes,
   Calendar,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   ClipboardCheck,
   Clock,
   Edit3,
+  ExternalLink,
   GripVertical,
   LayoutList,
   Plus,
   RotateCcw,
   Search,
   Trash2,
-  Wallet,
   X,
 } from 'lucide-react';
 import { formatDateID, formatNumber, formatRupiah, todayISODate } from '../lib/format';
 import {
+  computeRabMaterialsTotal,
   computeWeightedRabProgress,
   getProjectScheduleSummary,
   parseProjectTimelineData,
@@ -28,39 +28,41 @@ import {
   serializeRabTimelineMeta,
 } from '../lib/timeline';
 import {
-  createWorkerPaymentRecord,
   deleteProjectRecord,
   deleteRabItemRecord,
-  deleteWorkerPaymentRecord,
   fetchProjectDetailRecords,
   recordMaterialUsageTransaction,
   saveProjectRecord,
   saveRabItemRecord,
-  updateWorkerPaymentRecord,
 } from '../lib/db';
 import { extractErrorMessage } from '../lib/supabase';
 import {
+  AppModule,
   MaterialUsage,
+  ProductionMaterial,
   Project,
   ProjectMilestone,
   ProjectMilestoneStatus,
   ProjectRabItem,
   ProjectStatus,
+  RabProductionMaterial,
   WarehouseStock,
   WorkerPayment,
-  WorkerPaymentEntry,
-  WorkerPaymentStatus,
 } from '../types/database';
 import { ProjectTimelineCalendar } from './ProjectTimelineCalendar';
+import { ProjectWorkersTab } from './ProjectWorkersTab';
+import { RabMaterialsModal } from './RabMaterialsModal';
 import { useToast } from './Toast';
 
 interface ProjectsModuleProps {
   projects: Project[];
   warehouseStock: WarehouseStock[];
   materialUsage: MaterialUsage[];
+  productionMaterials: ProductionMaterial[];
   selectedProjectId: string | null;
   onSelectProject: (id: string | null) => void;
   onReloadAll: () => Promise<void>;
+  onNavigate: (mod: AppModule) => void;
   userId: string;
 }
 
@@ -96,9 +98,11 @@ export function ProjectsModule({
   projects,
   warehouseStock,
   materialUsage,
+  productionMaterials,
   selectedProjectId,
   onSelectProject,
   onReloadAll,
+  onNavigate,
   userId,
 }: ProjectsModuleProps) {
   const { showToast } = useToast();
@@ -130,7 +134,7 @@ export function ProjectsModule({
   const [workerPayments, setWorkerPayments] = useState<WorkerPayment[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
-  // RAB Form State
+  // RAB Form State + Production Materials Builder
   const [showRabForm, setShowRabForm] = useState(false);
   const [editingRab, setEditingRab] = useState<ProjectRabItem | null>(null);
   const [savingRab, setSavingRab] = useState(false);
@@ -144,31 +148,17 @@ export function ProjectsModule({
     target_date: '',
     notes: '',
   });
+  const [rabMaterialsDraft, setRabMaterialsDraft] = useState<RabProductionMaterial[]>([]);
+  const [rabMatSelectedDbId, setRabMatSelectedDbId] = useState('');
+  const [rabMatName, setRabMatName] = useState('');
+  const [rabMatQty, setRabMatQty] = useState('1');
+  const [rabMatUnit, setRabMatUnit] = useState('pcs');
+  const [rabMatPrice, setRabMatPrice] = useState('');
+  const [managingMaterialsRabItem, setManagingMaterialsRabItem] = useState<ProjectRabItem | null>(
+    null
+  );
   const [rabProgressDrafts, setRabProgressDrafts] = useState<Record<string, number>>({});
   const [savingRabTimelineId, setSavingRabTimelineId] = useState<string | null>(null);
-
-  // Worker Form State
-  const [showWorkerForm, setShowWorkerForm] = useState(false);
-  const [savingWorker, setSavingWorker] = useState(false);
-  const [workerForm, setWorkerForm] = useState({
-    worker_name: '',
-    work_scope: '',
-    contract_value: '',
-    initial_dp: '',
-    dp_date: todayISODate(),
-    notes: '',
-  });
-
-  // Add Payment Transaction Modal
-  const [payingWorker, setPayingWorker] = useState<WorkerPayment | null>(null);
-  const [savingPaymentTx, setSavingPaymentTx] = useState(false);
-  const [paymentTxForm, setPaymentTxForm] = useState({
-    stage: 'Termin 1',
-    amount: '',
-    date: todayISODate(),
-    notes: '',
-  });
-  const [expandedWorkerIds, setExpandedWorkerIds] = useState<Record<string, boolean>>({});
 
   // Project Material Usage Form State
   const [usageStockId, setUsageStockId] = useState('');
@@ -621,6 +611,12 @@ export function ProjectsModule({
       target_date: selectedProject?.deadline || '',
       notes: '',
     });
+    setRabMaterialsDraft([]);
+    setRabMatSelectedDbId('');
+    setRabMatName('');
+    setRabMatQty('1');
+    setRabMatUnit('pcs');
+    setRabMatPrice('');
     setShowRabForm(true);
   };
 
@@ -637,7 +633,57 @@ export function ProjectsModule({
       target_date: parsed.meta.target_date,
       notes: parsed.cleanNotes,
     });
+    setRabMaterialsDraft(parsed.meta.materials || []);
+    setRabMatSelectedDbId('');
+    setRabMatName('');
+    setRabMatQty('1');
+    setRabMatUnit('pcs');
+    setRabMatPrice('');
     setShowRabForm(true);
+  };
+
+  const handleSelectDbMaterialInRabForm = (matId: string) => {
+    setRabMatSelectedDbId(matId);
+    const found = productionMaterials.find((m) => m.id === matId);
+    if (found) {
+      setRabMatName(found.name);
+      setRabMatUnit(found.unit || 'pcs');
+      setRabMatPrice(String(found.unit_price));
+    }
+  };
+
+  const handleAddDraftMaterialInRabForm = () => {
+    const cleanName = rabMatName.trim();
+    const qty = parseFloat(rabMatQty || '0');
+    const price = parseFloat(rabMatPrice || '0');
+    if (!cleanName) {
+      showToast('error', 'Nama Bahan Kosong', 'Pilih bahan dari database atau ketik nama bahan.');
+      return;
+    }
+    if (Number.isNaN(qty) || qty <= 0) {
+      showToast('error', 'Jumlah Tidak Valid', 'Jumlah kebutuhan bahan harus lebih dari 0.');
+      return;
+    }
+    if (Number.isNaN(price) || price < 0) {
+      showToast('error', 'Harga Tidak Valid', 'Harga satuan bahan harus berupa angka positif.');
+      return;
+    }
+    setRabMaterialsDraft((prev) => [
+      ...prev,
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        material_id: rabMatSelectedDbId || null,
+        name: cleanName,
+        unit: rabMatUnit.trim() || 'pcs',
+        quantity: qty,
+        unit_price: price,
+      },
+    ]);
+    setRabMatSelectedDbId('');
+    setRabMatName('');
+    setRabMatQty('1');
+    setRabMatUnit('pcs');
+    setRabMatPrice('');
   };
 
   const handleSaveRab = async (e: React.FormEvent) => {
@@ -660,12 +706,14 @@ export function ProjectsModule({
             target_date: '',
             progress: 0,
             status: ProjectMilestoneStatus.BELUM_MULAI,
+            materials: [],
           };
 
       const serializedNotes = serializeRabTimelineMeta(rabForm.notes, {
         ...existingMeta,
         start_date: rabForm.start_date,
         target_date: rabForm.target_date,
+        materials: rabMaterialsDraft,
       });
 
       const payload = {
@@ -691,6 +739,45 @@ export function ProjectsModule({
       showToast('error', 'Gagal Menyimpan RAB', msg);
     } finally {
       setSavingRab(false);
+    }
+  };
+
+  const handleSaveRabMaterialsFromModal = async (
+    rabItem: ProjectRabItem,
+    materials: RabProductionMaterial[],
+    syncUnitPrice?: number
+  ) => {
+    if (!selectedProject) return;
+    const { cleanNotes, meta } = parseRabTimelineMeta(rabItem.notes);
+    const nextNotes = serializeRabTimelineMeta(cleanNotes, {
+      ...meta,
+      materials,
+    });
+    const nextUnitPrice =
+      syncUnitPrice !== undefined ? syncUnitPrice : Number(rabItem.unit_price);
+
+    try {
+      await saveRabItemRecord(rabItem.id, {
+        project_id: rabItem.project_id,
+        category: rabItem.category,
+        item_name: rabItem.item_name,
+        volume: Number(rabItem.volume),
+        unit: rabItem.unit,
+        unit_price: nextUnitPrice,
+        notes: nextNotes,
+      });
+      showToast(
+        'success',
+        'Bahan Produksi Item Disimpan',
+        syncUnitPrice !== undefined
+          ? `${rabItem.item_name} diperbarui beserta harga satuan RAB.`
+          : `${materials.length} bahan tersimpan pada ${rabItem.item_name}.`
+      );
+      await loadProjectDetail(selectedProject.id);
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Gagal menyimpan bahan produksi item.');
+      showToast('error', 'Gagal Menyimpan', msg);
+      throw err;
     }
   };
 
@@ -742,6 +829,7 @@ export function ProjectsModule({
       target_date: patch.target_date !== undefined ? patch.target_date : meta.target_date,
       progress: Math.min(100, Math.max(0, Math.round(nextProgress))),
       status: nextStatus,
+      materials: patch.materials !== undefined ? patch.materials : meta.materials,
     };
 
     const nextNotes = serializeRabTimelineMeta(cleanNotes, nextMeta);
@@ -815,138 +903,6 @@ export function ProjectsModule({
       showToast('error', 'Gagal Menyimpan', msg);
     } finally {
       setSavingTimeline(false);
-    }
-  };
-
-  // Worker Borongan Handlers
-  const handleSaveWorker = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedProject) return;
-
-    const contractVal = parseFloat(workerForm.contract_value || '0');
-    const dpVal = parseFloat(workerForm.initial_dp || '0');
-    if (Number.isNaN(contractVal) || contractVal <= 0) {
-      showToast('error', 'Nilai Borongan Tidak Valid', 'Masukkan nilai borongan lebih dari 0.');
-      return;
-    }
-
-    const history: WorkerPaymentEntry[] = [];
-    let totalPaid = 0;
-    if (!Number.isNaN(dpVal) && dpVal > 0) {
-      totalPaid = dpVal;
-      history.push({
-        id: `${Date.now()}`,
-        stage: dpVal >= contractVal ? 'Lunas' : 'DP',
-        amount: dpVal,
-        date: workerForm.dp_date || todayISODate(),
-        notes: workerForm.notes.trim() || 'Pembayaran awal / DP',
-      });
-    }
-
-    const status =
-      totalPaid <= 0
-        ? WorkerPaymentStatus.BELUM_BAYAR
-        : totalPaid >= contractVal
-          ? WorkerPaymentStatus.LUNAS
-          : WorkerPaymentStatus.DP_TERMIN;
-
-    setSavingWorker(true);
-    try {
-      await createWorkerPaymentRecord({
-        project_id: selectedProject.id,
-        worker_name: workerForm.worker_name.trim(),
-        work_scope: workerForm.work_scope.trim(),
-        contract_value: contractVal,
-        total_paid: totalPaid,
-        payment_status: status,
-        payment_history: history,
-      });
-      showToast('success', 'Kontrak Tukang Disimpan', workerForm.worker_name.trim());
-      setShowWorkerForm(false);
-      setWorkerForm({
-        worker_name: '',
-        work_scope: '',
-        contract_value: '',
-        initial_dp: '',
-        dp_date: todayISODate(),
-        notes: '',
-      });
-      await loadProjectDetail(selectedProject.id);
-    } catch (err) {
-      const msg = extractErrorMessage(err, 'Gagal menyimpan kontrak tukang.');
-      showToast('error', 'Gagal Menyimpan', msg);
-    } finally {
-      setSavingWorker(false);
-    }
-  };
-
-  const openPaymentTxModal = (worker: WorkerPayment) => {
-    const remaining = Math.max(0, Number(worker.contract_value) - Number(worker.total_paid));
-    setPayingWorker(worker);
-    setPaymentTxForm({
-      stage: Number(worker.total_paid) === 0 ? 'DP' : 'Termin',
-      amount: remaining > 0 ? String(remaining) : '',
-      date: todayISODate(),
-      notes: '',
-    });
-  };
-
-  const handleSavePaymentTx = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedProject || !payingWorker) return;
-
-    const amount = parseFloat(paymentTxForm.amount || '0');
-    if (Number.isNaN(amount) || amount <= 0) {
-      showToast('error', 'Nominal Tidak Valid', 'Jumlah pembayaran harus lebih dari 0.');
-      return;
-    }
-
-    const newEntry: WorkerPaymentEntry = {
-      id: `${Date.now()}`,
-      stage: paymentTxForm.stage,
-      amount,
-      date: paymentTxForm.date || todayISODate(),
-      notes: paymentTxForm.notes.trim(),
-    };
-
-    const updatedHistory = [...(payingWorker.payment_history || []), newEntry];
-    const newTotalPaid = Number(payingWorker.total_paid) + amount;
-    const newStatus =
-      newTotalPaid >= Number(payingWorker.contract_value)
-        ? WorkerPaymentStatus.LUNAS
-        : WorkerPaymentStatus.DP_TERMIN;
-
-    setSavingPaymentTx(true);
-    try {
-      await updateWorkerPaymentRecord(payingWorker.id, {
-        total_paid: newTotalPaid,
-        payment_status: newStatus,
-        payment_history: updatedHistory,
-      });
-      showToast(
-        'success',
-        'Pembayaran Dicatat',
-        `${paymentTxForm.stage} sebesar ${formatRupiah(amount)} untuk ${payingWorker.worker_name}.`
-      );
-      setPayingWorker(null);
-      await loadProjectDetail(selectedProject.id);
-    } catch (err) {
-      const msg = extractErrorMessage(err, 'Gagal mencatat pembayaran.');
-      showToast('error', 'Gagal Menyimpan', msg);
-    } finally {
-      setSavingPaymentTx(false);
-    }
-  };
-
-  const handleDeleteWorker = async (worker: WorkerPayment) => {
-    if (!selectedProject) return;
-    try {
-      await deleteWorkerPaymentRecord(worker.id);
-      showToast('success', 'Data Tukang Dihapus', worker.worker_name);
-      await loadProjectDetail(selectedProject.id);
-    } catch (err) {
-      const msg = extractErrorMessage(err, 'Gagal menghapus data tukang.');
-      showToast('error', 'Gagal Menghapus', msg);
     }
   };
 
@@ -1054,7 +1010,7 @@ export function ProjectsModule({
             <div>
               <h2 className="text-xl font-bold text-slate-900">Daftar Proyek &amp; Kontrak</h2>
               <p className="text-sm text-slate-500 mt-0.5">
-                Kelola data proyek, item RAB, jasa tukang borongan, serta laporan laba rugi.
+                Kelola data proyek, item RAB beserta bahan produksi, jasa tukang, serta laporan laba rugi.
               </p>
             </div>
             <button
@@ -1448,7 +1404,7 @@ export function ProjectsModule({
                   const tabMeta: Record<ProjectSubTab, { label: string }> = {
                     timeline: { label: 'Timeline & Progress' },
                     rab: { label: `Item & RAB (${rabItems.length})` },
-                    workers: { label: 'Jasa Tukang Borongan' },
+                    workers: { label: `Jasa Tukang (${workerPayments.length})` },
                     usage: { label: `Penggunaan Bahan (${projectMaterialUsages.length})` },
                     profit: { label: 'Realisasi & Laba Rugi' },
                   };
@@ -2061,26 +2017,37 @@ export function ProjectsModule({
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h3 className="text-base font-semibold text-slate-900">
-                        Rencana Anggaran Biaya (RAB)
+                        Rencana Anggaran Biaya (RAB) &amp; Bahan Produksi
                       </h3>
                       <p className="text-xs text-slate-500">
-                        Daftar item pekerjaan proyek dan estimasi biaya per item (otomatis terhubung ke Timeline &amp; Progress).
+                        Daftar item pekerjaan proyek beserta rincian bahan produksi per item (terhubung ke Timeline &amp; Database Bahan).
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={openNewRab}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
-                    >
-                      <Plus className="h-4 w-4" />
-                      <span>Tambah Item RAB</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('materials')}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <Boxes className="h-3.5 w-3.5 text-blue-700" />
+                        <span>Database Bahan ({productionMaterials.length})</span>
+                        <ExternalLink className="h-3 w-3 text-slate-400" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={openNewRab}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
+                      >
+                        <Plus className="h-4 w-4" />
+                        <span>Tambah Item RAB</span>
+                      </button>
+                    </div>
                   </div>
 
                   {showRabForm && (
                     <form
                       onSubmit={handleSaveRab}
-                      className="rounded-xl border border-blue-200 bg-white p-5 space-y-4"
+                      className="rounded-xl border border-blue-200 bg-white p-5 space-y-5"
                     >
                       <h4 className="text-sm font-semibold text-slate-900">
                         {editingRab ? 'Edit Item RAB' : 'Tambah Item Pekerjaan RAB'}
@@ -2196,6 +2163,163 @@ export function ProjectsModule({
                           />
                         </div>
                       </div>
+
+                      {/* Komposisi Bahan Produksi Item di Dalam Form RAB */}
+                      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Boxes className="h-4 w-4 text-blue-700" />
+                            <span className="text-xs font-semibold text-slate-800">
+                              Bahan-Bahan Produksi Item ({rabMaterialsDraft.length})
+                            </span>
+                          </div>
+                          {rabMaterialsDraft.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const vol = Math.max(0.01, parseFloat(rabForm.volume || '1') || 1);
+                                const totalMat = computeRabMaterialsTotal(rabMaterialsDraft);
+                                const unitFromMat = Math.round(totalMat / vol);
+                                setRabForm({ ...rabForm, unit_price: String(unitFromMat) });
+                              }}
+                              className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                            >
+                              Terapkan Total Bahan ke Harga Satuan (
+                              {formatRupiah(
+                                Math.round(
+                                  computeRabMaterialsTotal(rabMaterialsDraft) /
+                                    Math.max(0.01, parseFloat(rabForm.volume || '1') || 1)
+                                )
+                              )}
+                              )
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                          <div className="sm:col-span-4">
+                            <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                              Pilih dari Database Bahan
+                            </label>
+                            <select
+                              value={rabMatSelectedDbId}
+                              onChange={(e) => handleSelectDbMaterialInRabForm(e.target.value)}
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                            >
+                              <option value="">-- Pilih / Ketik Manual --</option>
+                              {productionMaterials.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.name} ({formatRupiah(m.unit_price)}/{m.unit})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="sm:col-span-3">
+                            <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                              Nama Bahan
+                            </label>
+                            <input
+                              type="text"
+                              value={rabMatName}
+                              onChange={(e) => {
+                                setRabMatName(e.target.value);
+                                if (rabMatSelectedDbId) setRabMatSelectedDbId('');
+                              }}
+                              placeholder="Nama bahan"
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                            />
+                          </div>
+                          <div className="sm:col-span-1">
+                            <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                              Qty
+                            </label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0.01"
+                              value={rabMatQty}
+                              onChange={(e) => setRabMatQty(e.target.value)}
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-mono focus:border-blue-700 focus:outline-none"
+                            />
+                          </div>
+                          <div className="sm:col-span-1">
+                            <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                              Satuan
+                            </label>
+                            <input
+                              type="text"
+                              value={rabMatUnit}
+                              onChange={(e) => setRabMatUnit(e.target.value)}
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                            />
+                          </div>
+                          <div className="sm:col-span-2">
+                            <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                              Harga (Rp)
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={rabMatPrice}
+                              onChange={(e) => setRabMatPrice(e.target.value)}
+                              placeholder="0"
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono focus:border-blue-700 focus:outline-none"
+                            />
+                          </div>
+                          <div className="sm:col-span-1">
+                            <button
+                              type="button"
+                              onClick={handleAddDraftMaterialInRabForm}
+                              className="w-full inline-flex items-center justify-center rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
+                            >
+                              <Plus className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {rabMaterialsDraft.length > 0 && (
+                          <div className="rounded-lg border border-slate-200 bg-white divide-y divide-slate-100 text-xs">
+                            {rabMaterialsDraft.map((mat) => (
+                              <div
+                                key={mat.id}
+                                className="px-3 py-2 flex items-center justify-between gap-2"
+                              >
+                                <span className="font-medium text-slate-800">
+                                  {mat.name}{' '}
+                                  <span className="font-mono text-slate-500">
+                                    ({formatNumber(mat.quantity)} {mat.unit} ×{' '}
+                                    {formatRupiah(mat.unit_price)})
+                                  </span>
+                                </span>
+                                <div className="flex items-center gap-3">
+                                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                                    {formatRupiah(mat.quantity * mat.unit_price)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setRabMaterialsDraft((prev) =>
+                                        prev.filter((x) => x.id !== mat.id)
+                                      )
+                                    }
+                                    className="text-slate-400 hover:text-red-700 cursor-pointer"
+                                    aria-label={`Hapus ${mat.name}`}
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                            <div className="px-3 py-2 bg-slate-50 flex items-center justify-between font-semibold">
+                              <span className="text-slate-700">Total Biaya Bahan Item</span>
+                              <span className="font-mono text-slate-900 tabular-nums">
+                                {formatRupiah(computeRabMaterialsTotal(rabMaterialsDraft))}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
                       <div className="flex items-center justify-end gap-2">
                         <button
                           type="button"
@@ -2227,6 +2351,7 @@ export function ProjectsModule({
                             <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                               <th className="py-3 px-4">Kategori</th>
                               <th className="py-3 px-4">Item Pekerjaan</th>
+                              <th className="py-3 px-4">Bahan Produksi</th>
                               <th className="py-3 px-4">Jadwal &amp; Progress</th>
                               <th className="py-3 px-4 text-right">Volume</th>
                               <th className="py-3 px-4 text-right">Harga Satuan</th>
@@ -2237,6 +2362,8 @@ export function ProjectsModule({
                           <tbody className="divide-y divide-slate-100 text-sm">
                             {rabItems.map((item) => {
                               const { cleanNotes, meta } = parseRabTimelineMeta(item.notes);
+                              const materials = meta.materials || [];
+                              const matTotal = computeRabMaterialsTotal(materials);
                               return (
                                 <tr key={item.id} className="hover:bg-slate-50/70">
                                   <td className="py-3 px-4 text-xs font-medium text-slate-600">
@@ -2247,6 +2374,24 @@ export function ProjectsModule({
                                     {cleanNotes && (
                                       <p className="text-xs text-slate-500 mt-0.5">{cleanNotes}</p>
                                     )}
+                                  </td>
+                                  <td className="py-3 px-4 text-xs">
+                                    <button
+                                      type="button"
+                                      onClick={() => setManagingMaterialsRabItem(item)}
+                                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                                        materials.length > 0
+                                          ? 'border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100'
+                                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                                      }`}
+                                    >
+                                      <Boxes className="h-3.5 w-3.5 shrink-0" />
+                                      <span>
+                                        {materials.length > 0
+                                          ? `${materials.length} Bahan · ${formatRupiah(matTotal)}`
+                                          : '+ Input Bahan'}
+                                      </span>
+                                    </button>
                                   </td>
                                   <td className="py-3 px-4 text-xs">
                                     <button
@@ -2306,7 +2451,7 @@ export function ProjectsModule({
                           </tbody>
                           <tfoot>
                             <tr className="border-t border-slate-200 bg-slate-50 font-semibold text-sm">
-                              <td colSpan={5} className="py-3 px-4 text-right text-slate-700">
+                              <td colSpan={6} className="py-3 px-4 text-right text-slate-700">
                                 Total RAB Proyek
                               </td>
                               <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">
@@ -2322,261 +2467,14 @@ export function ProjectsModule({
                 </div>
               )}
 
-              {/* SUB-TAB 2: JASA TUKANG BORONGAN */}
+              {/* SUB-TAB 2: JASA TUKANG (BORONGAN PER ITEM & HARIAN ABSENSI) */}
               {activeTab === 'workers' && (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h3 className="text-base font-semibold text-slate-900">
-                        Jasa Tukang Borongan &amp; Termin Pembayaran
-                      </h3>
-                      <p className="text-xs text-slate-500">
-                        Catat nilai kontrak borongan, riwayat pembayaran DP/termin/lunas, serta sisa tagihan.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setShowWorkerForm(true)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
-                    >
-                      <Plus className="h-4 w-4" />
-                      <span>Tambah Kontrak Tukang</span>
-                    </button>
-                  </div>
-
-                  {showWorkerForm && (
-                    <form
-                      onSubmit={handleSaveWorker}
-                      className="rounded-xl border border-blue-200 bg-white p-5 space-y-4"
-                    >
-                      <h4 className="text-sm font-semibold text-slate-900">
-                        Kontrak Jasa Tukang / Tim Borongan Baru
-                      </h4>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            Nama Tukang / Mandor Tim
-                          </label>
-                          <input
-                            type="text"
-                            required
-                            value={workerForm.worker_name}
-                            onChange={(e) =>
-                              setWorkerForm({ ...workerForm, worker_name: e.target.value })
-                            }
-                            placeholder="Contoh: Tim Pak Hendra"
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            Lingkup Pekerjaan
-                          </label>
-                          <input
-                            type="text"
-                            required
-                            value={workerForm.work_scope}
-                            onChange={(e) =>
-                              setWorkerForm({ ...workerForm, work_scope: e.target.value })
-                            }
-                            placeholder="Pasang Bata & Plester"
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            Nilai Borongan (Rp)
-                          </label>
-                          <input
-                            type="number"
-                            min="1"
-                            required
-                            value={workerForm.contract_value}
-                            onChange={(e) =>
-                              setWorkerForm({ ...workerForm, contract_value: e.target.value })
-                            }
-                            placeholder="15000000"
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-700 focus:outline-none"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            DP Awal (Opsional, Rp)
-                          </label>
-                          <input
-                            type="number"
-                            min="0"
-                            value={workerForm.initial_dp}
-                            onChange={(e) =>
-                              setWorkerForm({ ...workerForm, initial_dp: e.target.value })
-                            }
-                            placeholder="0"
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-700 focus:outline-none"
-                          />
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setShowWorkerForm(false)}
-                          className="rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                        >
-                          Batal
-                        </button>
-                        <button
-                          type="submit"
-                          disabled={savingWorker}
-                          className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
-                        >
-                          {savingWorker ? 'Menyimpan...' : 'Simpan Kontrak'}
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                    {workerPayments.length === 0 ? (
-                      <div className="p-10 text-center text-sm text-slate-500">
-                        Belum ada kontrak jasa tukang borongan pada proyek ini.
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-slate-200">
-                        {workerPayments.map((w) => {
-                          const remaining = Math.max(
-                            0,
-                            Number(w.contract_value) - Number(w.total_paid)
-                          );
-                          const isExpanded = !!expandedWorkerIds[w.id];
-                          return (
-                            <div key={w.id} className="p-4 sm:p-5">
-                              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                                <div>
-                                  <div className="flex items-center gap-2.5">
-                                    <h4 className="text-sm font-semibold text-slate-900">
-                                      {w.worker_name}
-                                    </h4>
-                                    <span
-                                      className={`text-xs font-semibold ${
-                                        w.payment_status === WorkerPaymentStatus.LUNAS
-                                          ? 'text-emerald-700'
-                                          : w.payment_status === WorkerPaymentStatus.DP_TERMIN
-                                            ? 'text-amber-700'
-                                            : 'text-slate-600'
-                                      }`}
-                                    >
-                                      · {w.payment_status}
-                                    </span>
-                                  </div>
-                                  <p className="text-xs text-slate-500 mt-0.5">{w.work_scope}</p>
-                                </div>
-
-                                <div className="grid grid-cols-3 gap-4 sm:gap-6 text-right">
-                                  <div>
-                                    <p className="text-xs text-slate-500">Nilai Borongan</p>
-                                    <p className="text-sm font-semibold font-mono tabular-nums text-slate-900">
-                                      {formatRupiah(w.contract_value)}
-                                    </p>
-                                  </div>
-                                  <div>
-                                    <p className="text-xs text-slate-500">Sudah Dibayar</p>
-                                    <p className="text-sm font-semibold font-mono tabular-nums text-emerald-700">
-                                      {formatRupiah(w.total_paid)}
-                                    </p>
-                                  </div>
-                                  <div>
-                                    <p className="text-xs text-slate-500">Sisa Tagihan</p>
-                                    <p
-                                      className={`text-sm font-semibold font-mono tabular-nums ${
-                                        remaining > 0 ? 'text-red-700' : 'text-emerald-700'
-                                      }`}
-                                    >
-                                      {formatRupiah(remaining)}
-                                    </p>
-                                  </div>
-                                </div>
-
-                                <div className="flex items-center gap-2 self-end lg:self-center">
-                                  <button
-                                    type="button"
-                                    onClick={() => openPaymentTxModal(w)}
-                                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer whitespace-nowrap"
-                                  >
-                                    <Wallet className="h-3.5 w-3.5" />
-                                    <span>Catat Bayar</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setExpandedWorkerIds((prev) => ({
-                                        ...prev,
-                                        [w.id]: !prev[w.id],
-                                      }))
-                                    }
-                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
-                                  >
-                                    <span>Riwayat ({(w.payment_history || []).length})</span>
-                                    {isExpanded ? (
-                                      <ChevronUp className="h-3.5 w-3.5" />
-                                    ) : (
-                                      <ChevronDown className="h-3.5 w-3.5" />
-                                    )}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteWorker(w)}
-                                    aria-label={`Hapus ${w.worker_name}`}
-                                    className="p-1.5 text-slate-400 hover:text-red-700 cursor-pointer"
-                                  >
-                                    <Trash2 className="h-4 w-4" />
-                                  </button>
-                                </div>
-                              </div>
-
-                              {isExpanded && (
-                                <div className="mt-4 pt-3 border-t border-slate-100">
-                                  {(w.payment_history || []).length === 0 ? (
-                                    <p className="text-xs text-slate-500">
-                                      Belum ada transaksi pembayaran tercatat.
-                                    </p>
-                                  ) : (
-                                    <table className="w-full text-left text-xs">
-                                      <thead>
-                                        <tr className="text-slate-500 border-b border-slate-100">
-                                          <th className="py-1.5 pr-3">Tahap</th>
-                                          <th className="py-1.5 pr-3">Tanggal</th>
-                                          <th className="py-1.5 pr-3">Catatan</th>
-                                          <th className="py-1.5 text-right">Nominal</th>
-                                        </tr>
-                                      </thead>
-                                      <tbody className="divide-y divide-slate-100">
-                                        {(w.payment_history || []).map((entry) => (
-                                          <tr key={entry.id}>
-                                            <td className="py-2 pr-3 font-medium text-slate-900">
-                                              {entry.stage}
-                                            </td>
-                                            <td className="py-2 pr-3 text-slate-600 tabular-nums">
-                                              {formatDateID(entry.date)}
-                                            </td>
-                                            <td className="py-2 pr-3 text-slate-600">
-                                              {entry.notes || '—'}
-                                            </td>
-                                            <td className="py-2 text-right font-mono tabular-nums font-medium text-emerald-700">
-                                              {formatRupiah(entry.amount)}
-                                            </td>
-                                          </tr>
-                                        ))}
-                                      </tbody>
-                                    </table>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                </div>
+                <ProjectWorkersTab
+                  projectId={selectedProject.id}
+                  rabItems={rabItems}
+                  workerPayments={workerPayments}
+                  onReloadDetail={() => loadProjectDetail(selectedProject.id)}
+                />
               )}
 
               {/* SUB-TAB 3: PENGGUNAAN BAHAN (AMBIL DARI STOK GUDANG) */}
@@ -2821,7 +2719,7 @@ export function ProjectsModule({
                           Laporan Laba Rugi Proyek
                         </h3>
                         <p className="text-xs text-slate-500">
-                          Rumus: Nilai Proyek − (Total Realisasi Bahan + Total Jasa Tukang Borongan)
+                          Rumus: Nilai Proyek − (Total Realisasi Bahan + Total Jasa Tukang)
                         </p>
                       </div>
                       <span
@@ -2853,9 +2751,11 @@ export function ProjectsModule({
                       </div>
                       <div className="py-3 flex items-center justify-between">
                         <div>
-                          <span className="text-slate-700">Total Jasa Tukang Borongan</span>
+                          <span className="text-slate-700">
+                            Total Jasa Tukang (Borongan &amp; Harian)
+                          </span>
                           <p className="text-xs text-slate-400 tabular-nums">
-                            Sudah dibayarkan: {formatRupiah(totalWorkerPaid)} dari kontrak{' '}
+                            Sudah dibayarkan: {formatRupiah(totalWorkerPaid)} dari total tagihan{' '}
                             {formatRupiah(totalWorkerContract)}
                           </p>
                         </div>
@@ -3109,99 +3009,16 @@ export function ProjectsModule({
         </div>
       )}
 
-      {/* MODAL CATAT PEMBAYARAN TUKANG */}
-      {payingWorker && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden">
-            <div className="border-b border-slate-200 px-6 py-4">
-              <h3 className="text-base font-semibold text-slate-900">
-                Catat Pembayaran — {payingWorker.worker_name}
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                Sisa tagihan saat ini:{' '}
-                {formatRupiah(
-                  Math.max(0, Number(payingWorker.contract_value) - Number(payingWorker.total_paid))
-                )}
-              </p>
-            </div>
-            <form onSubmit={handleSavePaymentTx} className="p-6 space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Tahap Pembayaran
-                </label>
-                <select
-                  value={paymentTxForm.stage}
-                  onChange={(e) => setPaymentTxForm({ ...paymentTxForm, stage: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
-                >
-                  <option value="DP">DP (Uang Muka)</option>
-                  <option value="Termin 1">Termin 1</option>
-                  <option value="Termin 2">Termin 2</option>
-                  <option value="Termin 3">Termin 3</option>
-                  <option value="Pelunasan">Pelunasan</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Nominal Pembayaran (Rp)
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  required
-                  value={paymentTxForm.amount}
-                  onChange={(e) => setPaymentTxForm({ ...paymentTxForm, amount: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-700 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Tanggal Pembayaran
-                </label>
-                <input
-                  type="date"
-                  required
-                  value={paymentTxForm.date}
-                  onChange={(e) => setPaymentTxForm({ ...paymentTxForm, date: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Catatan / Bukti Transfer
-                </label>
-                <input
-                  type="text"
-                  value={paymentTxForm.notes}
-                  onChange={(e) => setPaymentTxForm({ ...paymentTxForm, notes: e.target.value })}
-                  placeholder="Contoh: Transfer BCA tahap struktur"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
-                />
-              </div>
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setPayingWorker(null)}
-                  className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingPaymentTx}
-                  className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
-                >
-                  {savingPaymentTx ? 'Menyimpan...' : 'Simpan Pembayaran'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* MODAL BAHAN PRODUKSI PER ITEM RAB */}
+      <RabMaterialsModal
+        rabItem={managingMaterialsRabItem}
+        productionMaterials={productionMaterials}
+        userId={userId}
+        onClose={() => setManagingMaterialsRabItem(null)}
+        onSaveMaterials={handleSaveRabMaterialsFromModal}
+        onReloadAll={onReloadAll}
+        onOpenMaterialsPage={() => onNavigate('materials')}
+      />
 
       {/* MODAL JADWAL & PROGRESS PROYEK */}
       {showScheduleModal && selectedProject && (
