@@ -7,19 +7,19 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { formatDateID, formatNumber, formatRupiah } from '../lib/format';
+import { getProjectScheduleSummary } from '../lib/timeline';
 import {
   AppModule,
+  MaterialUsage,
   Project,
   ProjectStatus,
-  Purchase,
-  PurchaseStatus,
   WarehouseStock,
 } from '../types/database';
 
 interface DashboardViewProps {
   projects: Project[];
   warehouseStock: WarehouseStock[];
-  purchases: Purchase[];
+  materialUsage: MaterialUsage[];
   loading: boolean;
   onNavigate: (mod: AppModule) => void;
   onOpenProject: (projectId: string) => void;
@@ -28,7 +28,7 @@ interface DashboardViewProps {
 export function DashboardView({
   projects,
   warehouseStock,
-  purchases,
+  materialUsage,
   loading,
   onNavigate,
   onOpenProject,
@@ -44,9 +44,7 @@ export function DashboardView({
   const lowStockItems = warehouseStock.filter(
     (s) => Number(s.quantity) <= Number(s.min_stock)
   );
-  const pendingPurchases = purchases.filter(
-    (p) => p.status === PurchaseStatus.BELUM_MASUK
-  );
+  const totalUsageCost = materialUsage.reduce((sum, u) => sum + Number(u.total_cost || 0), 0);
 
   if (loading) {
     return (
@@ -155,7 +153,7 @@ export function DashboardView({
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">Proyek Berjalan &amp; Terbaru</h3>
-              <p className="text-xs text-slate-500">Klik baris proyek untuk membuka detail RAB dan laba rugi.</p>
+              <p className="text-xs text-slate-500">Klik baris proyek untuk membuka detail RAB, penggunaan bahan, dan laba rugi.</p>
             </div>
             <button
               type="button"
@@ -188,72 +186,97 @@ export function DashboardView({
                     <th className="py-3 px-4">Proyek / Klien</th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-4 text-right">Nilai Proyek</th>
-                    <th className="py-3 px-4">Deadline</th>
+                    <th className="py-3 px-4">Timeline</th>
                     <th className="py-3 px-4 w-32">Progress</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
-                  {projects.slice(0, 6).map((p) => (
-                    <tr
-                      key={p.id}
-                      onClick={() => onOpenProject(p.id)}
-                      className="hover:bg-slate-50 transition-colors cursor-pointer"
-                    >
-                      <td className="py-3 px-4">
-                        <p className="font-medium text-slate-900">{p.name}</p>
-                        <p className="text-xs text-slate-500">{p.client_name}</p>
-                      </td>
-                      <td className="py-3 px-4 text-xs font-medium">
-                        <span
-                          className={
-                            p.status === ProjectStatus.SELESAI
-                              ? 'text-emerald-700'
-                              : p.status === ProjectStatus.TERTUNDA
-                                ? 'text-amber-700'
-                                : 'text-blue-700'
-                          }
-                        >
-                          {p.status}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800 text-xs sm:text-sm">
-                        {formatRupiah(p.project_value)}
-                      </td>
-                      <td className="py-3 px-4 text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                        {formatDateID(p.deadline)}
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-2">
-                          <div className="h-1.5 flex-1 rounded-full bg-slate-100 overflow-hidden">
-                            <div
-                              className="h-full bg-blue-700 rounded-full"
-                              style={{ width: `${Math.min(100, Math.max(0, p.progress))}%` }}
-                            />
-                          </div>
-                          <span className="text-xs font-mono tabular-nums text-slate-700 w-9 text-right">
-                            {p.progress}%
+                  {projects.slice(0, 6).map((p) => {
+                    const schedule = getProjectScheduleSummary(p);
+                    const pct = Math.min(100, Math.max(0, p.progress));
+                    return (
+                      <tr
+                        key={p.id}
+                        onClick={() => onOpenProject(p.id)}
+                        className="hover:bg-slate-50 transition-colors cursor-pointer"
+                      >
+                        <td className="py-3 px-4">
+                          <p className="font-medium text-slate-900">{p.name}</p>
+                          <p className="text-xs text-slate-500">{p.client_name}</p>
+                        </td>
+                        <td className="py-3 px-4 text-xs font-medium">
+                          <span
+                            className={
+                              p.status === ProjectStatus.SELESAI
+                                ? 'text-emerald-700'
+                                : p.status === ProjectStatus.TERTUNDA
+                                  ? 'text-amber-700'
+                                  : 'text-blue-700'
+                            }
+                          >
+                            {p.status}
                           </span>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800 text-xs sm:text-sm">
+                          {formatRupiah(p.project_value)}
+                        </td>
+                        <td className="py-3 px-4 text-xs whitespace-nowrap">
+                          <p className="text-slate-700 tabular-nums">
+                            {formatDateID(p.start_date)} – {formatDateID(p.deadline)}
+                          </p>
+                          <p
+                            className={`mt-0.5 font-medium tabular-nums ${
+                              schedule.tone === 'red'
+                                ? 'text-red-600'
+                                : schedule.tone === 'emerald'
+                                  ? 'text-emerald-700'
+                                  : schedule.tone === 'amber'
+                                    ? 'text-amber-700'
+                                    : 'text-slate-500'
+                            }`}
+                          >
+                            {schedule.scheduleLabel}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2">
+                            <div className="h-1.5 flex-1 rounded-full bg-slate-100 overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${
+                                  p.status === ProjectStatus.SELESAI || pct === 100
+                                    ? 'bg-emerald-600'
+                                    : p.status === ProjectStatus.TERTUNDA
+                                      ? 'bg-amber-500'
+                                      : 'bg-blue-700'
+                                }`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span className="text-xs font-mono tabular-nums text-slate-700 w-9 text-right">
+                              {pct}%
+                            </span>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           )}
         </section>
 
-        {/* Peringatan Stok & Antrean Gudang */}
+        {/* Peringatan Stok & Pemakaian Bahan */}
         <div className="space-y-6">
           <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
               <h3 className="text-sm font-semibold text-slate-900">Peringatan Stok Menipis</h3>
               <button
                 type="button"
-                onClick={() => onNavigate('usage')}
+                onClick={() => onNavigate('gudang')}
                 className="text-xs font-medium text-blue-700 hover:text-blue-800 cursor-pointer"
               >
-                Laporan Stok
+                Buka Gudang
               </button>
             </div>
             {lowStockItems.length === 0 ? (
@@ -280,21 +303,20 @@ export function DashboardView({
           </section>
 
           <section className="rounded-xl border border-slate-200 bg-white p-5">
-            <h3 className="text-sm font-semibold text-slate-900">Antrean Penerimaan Gudang</h3>
+            <h3 className="text-sm font-semibold text-slate-900">Total Pemakaian Bahan</h3>
             <p className="text-xs text-slate-500 mt-1">
-              Pembelanjaan bahan yang masih berstatus Belum Masuk Gudang.
+              Akumulasi material gudang yang telah digunakan oleh seluruh proyek.
             </p>
-            <div className="mt-4 flex items-center justify-between">
-              <span className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                {pendingPurchases.length}{' '}
-                <span className="text-xs font-sans font-normal text-slate-500">item belanja</span>
+            <div className="mt-4 flex items-center justify-between gap-2">
+              <span className="text-lg font-bold font-mono tabular-nums text-slate-900 truncate">
+                {formatRupiah(totalUsageCost)}
               </span>
               <button
                 type="button"
-                onClick={() => onNavigate('warehouse')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                onClick={() => onNavigate('gudang')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
               >
-                <span>Verifikasi Gudang</span>
+                <span>Detail Gudang</span>
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
             </div>

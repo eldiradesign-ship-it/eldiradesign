@@ -16,6 +16,21 @@ export enum WorkerPaymentStatus {
   LUNAS = 'Lunas',
 }
 
+export enum ProjectMilestoneStatus {
+  BELUM_MULAI = 'Belum Mulai',
+  BERJALAN = 'Berjalan',
+  SELESAI = 'Selesai',
+}
+
+export interface ProjectMilestone {
+  id: string;
+  title: string;
+  start_date: string;
+  target_date: string;
+  status: ProjectMilestoneStatus;
+  notes: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -131,5 +146,4 @@ export type AppModule =
   | 'dashboard'
   | 'projects'
   | 'purchasing'
-  | 'warehouse'
-  | 'usage';
+  | 'gudang';

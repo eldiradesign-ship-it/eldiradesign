@@ -1,11 +1,25 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createClient } from '@supabase/supabase-js';
-import { Check, Copy, Database, KeyRound, RotateCcw, X } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  Database,
+  FileUp,
+  KeyRound,
+  Link2,
+  Power,
+  RotateCcw,
+  X,
+} from 'lucide-react';
 import schemaSql from '../../schema.sql?raw';
 import {
   clearManualSupabaseConfig,
+  extractErrorMessage,
+  generateOneClickConnectLink,
   getSupabaseConfig,
+  parseEnvOrConfigText,
   saveManualSupabaseConfig,
+  setStorageConnectionMode,
   validateSupabaseInputs,
 } from '../lib/supabase';
 import { useToast } from './Toast';
@@ -22,12 +36,16 @@ export function ConnectionSettingsModal({
   onConfigUpdated,
 }: ConnectionSettingsModalProps) {
   const { showToast } = useToast();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const [url, setUrl] = useState('');
   const [anonKey, setAnonKey] = useState('');
   const [source, setSource] = useState<'env' | 'manual' | 'none'>('none');
+  const [activeMode, setActiveMode] = useState<'supabase' | 'local'>('local');
   const [testing, setTesting] = useState(false);
   const [activeTab, setActiveTab] = useState<'config' | 'sql'>('config');
   const [copiedSql, setCopiedSql] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -35,6 +53,7 @@ export function ConnectionSettingsModal({
     setUrl(cfg.url);
     setAnonKey(cfg.anonKey);
     setSource(cfg.source);
+    setActiveMode(cfg.activeMode);
     setActiveTab('config');
   }, [isOpen]);
 
@@ -60,18 +79,33 @@ export function ConnectionSettingsModal({
         throw error;
       }
 
-      if (!isEnvLocked) {
+      if (isEnvLocked) {
+        setStorageConnectionMode('supabase');
+      } else {
         saveManualSupabaseConfig(url, anonKey);
       }
-      showToast('success', 'Koneksi Berhasil', 'Konfigurasi Supabase telah tersimpan dan siap digunakan.');
+      showToast('success', 'Koneksi Berhasil', 'Terhubung ke Supabase Cloud.');
       onConfigUpdated();
       onClose();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal terhubung ke server Supabase.';
+      const msg = extractErrorMessage(err, 'Gagal terhubung ke server Supabase.');
       showToast('error', 'Koneksi Gagal', msg);
     } finally {
       setTesting(false);
     }
+  };
+
+  const handleQuickSwitchMode = (targetMode: 'supabase' | 'local') => {
+    setStorageConnectionMode(targetMode);
+    showToast(
+      'info',
+      targetMode === 'supabase' ? 'Mode Supabase Aktif' : 'Beralih ke Mode Lokal',
+      targetMode === 'supabase'
+        ? 'Menggunakan konfigurasi Supabase yang tersimpan.'
+        : 'Kredensial Supabase tetap disimpan untuk koneksi 1-klik berikutnya.'
+    );
+    onConfigUpdated();
+    onClose();
   };
 
   const handleResetManual = () => {
@@ -79,8 +113,54 @@ export function ConnectionSettingsModal({
     setUrl('');
     setAnonKey('');
     setSource('none');
+    setActiveMode('local');
     onConfigUpdated();
-    showToast('info', 'Konfigurasi Dihapus', 'Pengaturan koneksi manual telah dikosongkan.');
+    showToast('info', 'Koneksi Dihapus', 'Kredensial manual dihapus dan kembali ke Mode Lokal.');
+  };
+
+  const handleCopyOneClickLink = async () => {
+    const validationErr = validateSupabaseInputs(url, anonKey);
+    if (validationErr) {
+      showToast('error', 'Belum Bisa Buat Link', validationErr);
+      return;
+    }
+    try {
+      const link = generateOneClickConnectLink(url, anonKey);
+      await navigator.clipboard.writeText(link);
+      setCopiedLink(true);
+      showToast(
+        'success',
+        'Link Koneksi 1-Klik Disalin',
+        'Simpan/buka link ini di browser atau perangkat lain untuk terhubung otomatis tanpa mengetik ulang.'
+      );
+      window.setTimeout(() => setCopiedLink(false), 3000);
+    } catch {
+      showToast('error', 'Gagal Menyalin Link', 'Browser membatasi akses clipboard.');
+    }
+  };
+
+  const handleImportEnvFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseEnvOrConfigText(text);
+      if (!parsed.url && !parsed.anonKey) {
+        showToast(
+          'warning',
+          'Format Tidak Dikenali',
+          'File tidak memuat VITE_SUPABASE_URL atau VITE_SUPABASE_ANON_KEY.'
+        );
+        return;
+      }
+      if (parsed.url) setUrl(parsed.url);
+      if (parsed.anonKey) setAnonKey(parsed.anonKey);
+      showToast('success', 'Kredensial Terbaca', 'Klik "Simpan & Uji Koneksi" untuk mengaktifkan.');
+    } catch {
+      showToast('error', 'Gagal Membaca File', 'Pastikan file berformat teks (.env / .txt / .json).');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleCopySql = async () => {
@@ -112,14 +192,12 @@ export function ConnectionSettingsModal({
                 Pengaturan Koneksi Supabase
               </h2>
               <p className="text-xs text-slate-500">
-                Sumber aktif:{' '}
-                <span className="font-medium text-slate-700">
-                  {source === 'env'
-                    ? 'Environment Variable (.env)'
-                    : source === 'manual'
-                      ? 'Konfigurasi Manual Browser'
-                      : 'Belum Terkonfigurasi'}
-                </span>
+                Mode aktif:{' '}
+                <strong className={activeMode === 'supabase' ? 'text-emerald-700' : 'text-slate-700'}>
+                  {activeMode === 'supabase' ? 'Supabase Cloud' : 'Mode Lokal Browser'}
+                </strong>
+                {source === 'env' && ' · Dari Environment Variable'}
+                {source === 'manual' && ' · Profil Tersimpan'}
               </p>
             </div>
           </div>
@@ -127,7 +205,7 @@ export function ConnectionSettingsModal({
             type="button"
             onClick={onClose}
             aria-label="Tutup modal"
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors cursor-pointer"
           >
             <X className="h-5 w-5" />
           </button>
@@ -137,18 +215,18 @@ export function ConnectionSettingsModal({
           <button
             type="button"
             onClick={() => setActiveTab('config')}
-            className={`pb-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
+            className={`pb-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'config'
                 ? 'border-blue-700 text-blue-700'
                 : 'border-transparent text-slate-600 hover:text-slate-900'
             }`}
           >
-            Kredensial Koneksi
+            Kredensial &amp; Koneksi 1-Klik
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('sql')}
-            className={`pb-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
+            className={`pb-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'sql'
                 ? 'border-blue-700 text-blue-700'
                 : 'border-transparent text-slate-600 hover:text-slate-900'
@@ -160,9 +238,66 @@ export function ConnectionSettingsModal({
 
         {activeTab === 'config' ? (
           <form onSubmit={handleSaveAndTest} className="p-6 space-y-4 overflow-y-auto">
+            {/* Quick 1-click actions bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {!isEnvLocked && (
+                  <>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".env,.txt,.json"
+                      onChange={handleImportEnvFile}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      <FileUp className="h-3.5 w-3.5" />
+                      <span>Muat File .env</span>
+                    </button>
+                  </>
+                )}
+
+                {url && anonKey && (
+                  <button
+                    type="button"
+                    onClick={handleCopyOneClickLink}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 cursor-pointer"
+                  >
+                    {copiedLink ? <Check className="h-3.5 w-3.5" /> : <Link2 className="h-3.5 w-3.5" />}
+                    <span>{copiedLink ? 'Link Disalin' : 'Salin Link 1-Klik'}</span>
+                  </button>
+                )}
+              </div>
+
+              {source !== 'none' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleQuickSwitchMode(activeMode === 'supabase' ? 'local' : 'supabase')
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                    activeMode === 'supabase'
+                      ? 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                      : 'bg-emerald-700 text-white hover:bg-emerald-800'
+                  }`}
+                >
+                  <Power className="h-3.5 w-3.5" />
+                  <span>
+                    {activeMode === 'supabase'
+                      ? 'Gunakan Mode Lokal'
+                      : 'Aktifkan Supabase (1-Klik)'}
+                  </span>
+                </button>
+              )}
+            </div>
+
             {isEnvLocked && (
               <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900">
-                Aplikasi saat ini menggunakan <code className="font-mono font-semibold">VITE_SUPABASE_URL</code> dan{' '}
+                Aplikasi membaca <code className="font-mono font-semibold">VITE_SUPABASE_URL</code> dan{' '}
                 <code className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</code> dari environment variable.
               </div>
             )}
@@ -199,7 +334,7 @@ export function ConnectionSettingsModal({
               />
               <p className="mt-1.5 flex items-center gap-1.5 text-xs text-slate-500">
                 <KeyRound className="h-3.5 w-3.5 shrink-0" />
-                Gunakan hanya <strong>anon / public key</strong>. Jangan pernah memasukkan service_role key.
+                Gunakan hanya <strong>anon / public key</strong>. Simpan <strong>Link 1-Klik</strong> untuk langsung terhubung di browser lain.
               </p>
             </div>
 
@@ -208,10 +343,10 @@ export function ConnectionSettingsModal({
                 <button
                   type="button"
                   onClick={handleResetManual}
-                  className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
                 >
                   <RotateCcw className="h-4 w-4" />
-                  Hapus Koneksi Manual
+                  Hapus Kredensial
                 </button>
               ) : (
                 <span />
@@ -221,17 +356,17 @@ export function ConnectionSettingsModal({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
                 >
-                  Batal
+                  Tutup
                 </button>
                 {!isEnvLocked && (
                   <button
                     type="submit"
                     disabled={testing}
-                    className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60 transition-colors"
+                    className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60 transition-colors cursor-pointer"
                   >
-                    {testing ? 'Menguji Koneksi...' : 'Simpan & Uji Koneksi'}
+                    {testing ? 'Menguji Koneksi...' : 'Simpan & Hubungkan'}
                   </button>
                 )}
               </div>
@@ -247,7 +382,7 @@ export function ConnectionSettingsModal({
               <button
                 type="button"
                 onClick={handleCopySql}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 shrink-0 transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 shrink-0 transition-colors cursor-pointer"
               >
                 {copiedSql ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                 {copiedSql ? 'Tersalin' : 'Salin SQL'}

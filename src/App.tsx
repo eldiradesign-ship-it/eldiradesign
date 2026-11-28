@@ -1,22 +1,31 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Session } from '@supabase/supabase-js';
 import { AlertCircle, Database } from 'lucide-react';
 import { AuthPage } from './components/AuthPage';
 import { ConnectionSettingsModal } from './components/ConnectionSettingsModal';
 import { DashboardView } from './components/DashboardView';
+import { GudangModule } from './components/GudangModule';
 import { Layout } from './components/Layout';
-import { MaterialUsageModule } from './components/MaterialUsageModule';
 import { ProjectsModule } from './components/ProjectsModule';
 import { PurchasingModule } from './components/PurchasingModule';
 import { ToastProvider, useToast } from './components/Toast';
-import { WarehouseReceivingModule } from './components/WarehouseReceivingModule';
-import { getSupabaseClient } from './lib/supabase';
+import {
+  AppSession,
+  fetchAllAppData,
+  getActiveSession,
+  signOutAccount,
+} from './lib/db';
+import {
+  consumeConnectionHashFromUrl,
+  extractErrorMessage,
+  getSupabaseClient,
+  getSupabaseConfig,
+  setStorageConnectionMode,
+} from './lib/supabase';
 import {
   AppModule,
   MaterialUsage,
   Project,
   Purchase,
-  PurchaseStatus,
   Supplier,
   WarehouseStock,
 } from './types/database';
@@ -24,7 +33,7 @@ import {
 function AppShell() {
   const { showToast } = useToast();
   const [configRevision, setConfigRevision] = useState(0);
-  const [session, setSession] = useState<Session | null>(null);
+  const [session, setSession] = useState<AppSession | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [connModalOpen, setConnModalOpen] = useState(false);
 
@@ -39,27 +48,26 @@ function AppShell() {
   const [dataLoading, setDataLoading] = useState(false);
   const [schemaError, setSchemaError] = useState<string | null>(null);
 
-  // Sync Supabase Auth Session
+  // Process #sb_connect= 1-click connection hash once on mount
   useEffect(() => {
-    const client = getSupabaseClient();
-    if (!client) {
-      setSession(null);
-      setAuthChecking(false);
-      return;
+    const res = consumeConnectionHashFromUrl();
+    if (res.applied) {
+      showToast('success', 'Koneksi Otomatis Aktif', 'Konfigurasi Supabase diterapkan dari link 1-klik.');
+      setConfigRevision((n) => n + 1);
+    } else if (res.error) {
+      showToast('error', 'Link Koneksi Tidak Valid', res.error);
     }
+  }, [showToast]);
 
+  // Sync Session (Supabase or Local Mode)
+  useEffect(() => {
     let active = true;
     setAuthChecking(true);
 
-    client.auth
-      .getSession()
-      .then(({ data, error }) => {
+    getActiveSession()
+      .then((activeSession) => {
         if (!active) return;
-        if (error) {
-          setSession(null);
-        } else {
-          setSession(data.session);
-        }
+        setSession(activeSession);
         setAuthChecking(false);
       })
       .catch(() => {
@@ -68,12 +76,27 @@ function AppShell() {
         setAuthChecking(false);
       });
 
+    const client = getSupabaseClient();
+    if (!client) {
+      return () => {
+        active = false;
+      };
+    }
+
     const {
       data: { subscription },
     } = client.auth.onAuthStateChange((_event, nextSession) => {
       if (!active) return;
-      setSession(nextSession);
-      if (!nextSession) {
+      if (nextSession) {
+        setSession({
+          user: {
+            id: nextSession.user.id,
+            email: nextSession.user.email || nextSession.user.id,
+          },
+          mode: 'supabase',
+        });
+      } else {
+        setSession(null);
         setProjects([]);
         setSuppliers([]);
         setPurchases([]);
@@ -90,50 +113,29 @@ function AppShell() {
   }, [configRevision]);
 
   const loadAllData = useCallback(async () => {
-    const client = getSupabaseClient();
-    if (!client || !session) return;
+    if (!session) return;
 
     setDataLoading(true);
     setSchemaError(null);
     try {
-      const [projRes, supRes, purRes, stockRes, usageRes] = await Promise.all([
-        client.from('projects').select('*').order('created_at', { ascending: false }),
-        client.from('suppliers').select('*').order('name', { ascending: true }),
-        client
-          .from('purchases')
-          .select('*, supplier:suppliers(id, name, phone), project:projects(id, name)')
-          .order('purchase_date', { ascending: false })
-          .order('created_at', { ascending: false }),
-        client.from('warehouse_stock').select('*').order('item_name', { ascending: true }),
-        client
-          .from('material_usage')
-          .select('*, project:projects(id, name)')
-          .order('usage_date', { ascending: false })
-          .order('created_at', { ascending: false }),
-      ]);
-
-      const firstError =
-        projRes.error || supRes.error || purRes.error || stockRes.error || usageRes.error;
-
-      if (firstError) {
-        throw firstError;
-      }
-
-      setProjects((projRes.data || []) as Project[]);
-      setSuppliers((supRes.data || []) as Supplier[]);
-      setPurchases((purRes.data || []) as Purchase[]);
-      setWarehouseStock((stockRes.data || []) as WarehouseStock[]);
-      setMaterialUsage((usageRes.data || []) as MaterialUsage[]);
+      const bundle = await fetchAllAppData();
+      setProjects(bundle.projects);
+      setSuppliers(bundle.suppliers);
+      setPurchases(bundle.purchases);
+      setWarehouseStock(bundle.warehouseStock);
+      setMaterialUsage(bundle.materialUsage);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal memuat data dari Supabase.';
+      const msg = extractErrorMessage(err, 'Gagal memuat data.');
+      const lower = msg.toLowerCase();
       if (
-        msg.toLowerCase().includes('relation') ||
-        msg.toLowerCase().includes('does not exist') ||
-        msg.toLowerCase().includes('schema cache')
+        lower.includes('relation') ||
+        lower.includes('does not exist') ||
+        lower.includes('schema cache') ||
+        lower.includes('schema.sql') ||
+        lower.includes('42p01') ||
+        lower.includes('pgrst205')
       ) {
-        setSchemaError(
-          'Tabel database belum ditemukan di Supabase Anda. Jalankan script schema.sql di SQL Editor Supabase terlebih dahulu.'
-        );
+        setSchemaError(msg);
       }
       showToast('error', 'Gagal Memuat Data', msg);
     } finally {
@@ -148,18 +150,16 @@ function AppShell() {
   }, [session, loadAllData]);
 
   const handleLogout = async () => {
-    const client = getSupabaseClient();
-    if (client) {
-      await client.auth.signOut();
-    }
+    await signOutAccount();
     setSession(null);
+    setProjects([]);
+    setSuppliers([]);
+    setPurchases([]);
+    setWarehouseStock([]);
+    setMaterialUsage([]);
+    setSelectedProjectId(null);
     showToast('info', 'Berhasil Keluar', 'Sesi Anda telah diakhiri dengan aman.');
   };
-
-  const pendingReceiveCount = useMemo(
-    () => purchases.filter((p) => p.status === PurchaseStatus.BELUM_MASUK).length,
-    [purchases]
-  );
 
   const lowStockCount = useMemo(
     () => warehouseStock.filter((s) => Number(s.quantity) <= Number(s.min_stock)).length,
@@ -169,6 +169,14 @@ function AppShell() {
   const handleOpenProjectFromDashboard = (projectId: string) => {
     setSelectedProjectId(projectId);
     setActiveModule('projects');
+  };
+
+  const supabaseConfig = getSupabaseConfig();
+
+  const handleQuickConnectSupabase = () => {
+    setStorageConnectionMode('supabase');
+    setConfigRevision((n) => n + 1);
+    showToast('info', 'Menghubungkan ke Supabase', 'Mengaktifkan profil koneksi tersimpan.');
   };
 
   if (authChecking) {
@@ -187,6 +195,8 @@ function AppShell() {
       {!session ? (
         <AuthPage
           onOpenConnectionSettings={() => setConnModalOpen(true)}
+          onAuthenticated={(nextSession) => setSession(nextSession)}
+          onConfigUpdated={() => setConfigRevision((n) => n + 1)}
           configRevision={configRevision}
         />
       ) : (
@@ -196,15 +206,17 @@ function AppShell() {
             setActiveModule(mod);
             if (mod !== 'projects') setSelectedProjectId(null);
           }}
-          userEmail={session.user.email || session.user.id}
+          userEmail={session.user.email}
+          storageMode={session.mode}
+          hasSavedSupabaseConfig={supabaseConfig.hasSavedCredentials}
+          onQuickConnectSupabase={handleQuickConnectSupabase}
           onLogout={handleLogout}
           onOpenConnectionSettings={() => setConnModalOpen(true)}
           onRefreshData={loadAllData}
           refreshing={dataLoading}
-          pendingReceiveCount={pendingReceiveCount}
           lowStockCount={lowStockCount}
         >
-          {schemaError && (
+          {schemaError && session.mode === 'supabase' && (
             <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-3">
                 <AlertCircle className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" />
@@ -230,7 +242,7 @@ function AppShell() {
             <DashboardView
               projects={projects}
               warehouseStock={warehouseStock}
-              purchases={purchases}
+              materialUsage={materialUsage}
               loading={dataLoading}
               onNavigate={setActiveModule}
               onOpenProject={handleOpenProjectFromDashboard}
@@ -240,6 +252,7 @@ function AppShell() {
           {activeModule === 'projects' && (
             <ProjectsModule
               projects={projects}
+              warehouseStock={warehouseStock}
               materialUsage={materialUsage}
               selectedProjectId={selectedProjectId}
               onSelectProject={setSelectedProjectId}
@@ -258,21 +271,13 @@ function AppShell() {
             />
           )}
 
-          {activeModule === 'warehouse' && (
-            <WarehouseReceivingModule
-              purchases={purchases}
-              warehouseStock={warehouseStock}
-              onReloadAll={loadAllData}
-            />
-          )}
-
-          {activeModule === 'usage' && (
-            <MaterialUsageModule
+          {activeModule === 'gudang' && (
+            <GudangModule
               projects={projects}
               warehouseStock={warehouseStock}
               materialUsage={materialUsage}
               onReloadAll={loadAllData}
-              userId={session.user.id}
+              onNavigate={setActiveModule}
             />
           )}
         </Layout>

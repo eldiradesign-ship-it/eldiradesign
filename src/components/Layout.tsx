@@ -1,12 +1,11 @@
 import React, { useState } from 'react';
 import {
   Building2,
-  ClipboardList,
   FolderKanban,
   LayoutDashboard,
   LogOut,
   Menu,
-  PackageCheck,
+  Package,
   RefreshCw,
   Settings,
   ShoppingCart,
@@ -18,11 +17,13 @@ interface LayoutProps {
   activeModule: AppModule;
   onSelectModule: (mod: AppModule) => void;
   userEmail: string;
+  storageMode: 'supabase' | 'local';
+  hasSavedSupabaseConfig: boolean;
+  onQuickConnectSupabase: () => void;
   onLogout: () => void;
   onOpenConnectionSettings: () => void;
   onRefreshData: () => void;
   refreshing: boolean;
-  pendingReceiveCount: number;
   lowStockCount: number;
   children: React.ReactNode;
 }
@@ -35,19 +36,20 @@ const NAV_ITEMS: Array<{
   { id: 'dashboard', label: 'Dashboard Utama', icon: LayoutDashboard },
   { id: 'projects', label: 'Proyek & RAB', icon: FolderKanban },
   { id: 'purchasing', label: 'Belanja Bahan', icon: ShoppingCart },
-  { id: 'warehouse', label: 'Input Stock Gudang', icon: PackageCheck },
-  { id: 'usage', label: 'Penggunaan Bahan', icon: ClipboardList },
+  { id: 'gudang', label: 'Gudang', icon: Package },
 ];
 
 export function Layout({
   activeModule,
   onSelectModule,
   userEmail,
+  storageMode,
+  hasSavedSupabaseConfig,
+  onQuickConnectSupabase,
   onLogout,
   onOpenConnectionSettings,
   onRefreshData,
   refreshing,
-  pendingReceiveCount,
   lowStockCount,
   children,
 }: LayoutProps) {
@@ -88,12 +90,7 @@ export function Layout({
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = activeModule === item.id;
-          const count =
-            item.id === 'warehouse'
-              ? pendingReceiveCount
-              : item.id === 'usage'
-                ? lowStockCount
-                : 0;
+          const count = item.id === 'gudang' ? lowStockCount : 0;
 
           return (
             <button
@@ -111,15 +108,7 @@ export function Layout({
                 <span className="truncate whitespace-nowrap">{item.label}</span>
               </span>
               {count > 0 && (
-                <span
-                  className={`text-xs font-mono tabular-nums px-1.5 py-0.5 rounded ${
-                    item.id === 'usage'
-                      ? 'bg-red-500/20 text-red-200'
-                      : isActive
-                        ? 'bg-blue-800 text-blue-100'
-                        : 'bg-slate-800 text-slate-300'
-                  }`}
-                >
+                <span className="text-xs font-mono tabular-nums px-1.5 py-0.5 rounded bg-red-500/20 text-red-200">
                   {count}
                 </span>
               )}
@@ -130,13 +119,28 @@ export function Layout({
 
       <div className="border-t border-slate-800 p-4 space-y-2.5">
         <div className="px-1">
-          <p className="text-xs text-slate-400">Masuk sebagai</p>
+          <p className="text-xs text-slate-400">
+            {storageMode === 'supabase' ? 'Supabase Cloud' : 'Mode Lokal Browser'}
+          </p>
           <p className="text-xs font-medium text-slate-200 truncate mt-0.5" title={userEmail}>
             {userEmail}
           </p>
         </div>
 
         <div className="grid grid-cols-1 gap-1.5">
+          {storageMode === 'local' && hasSavedSupabaseConfig && (
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false);
+                onQuickConnectSupabase();
+              }}
+              className="w-full flex items-center justify-center gap-2 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-600 transition-colors cursor-pointer"
+            >
+              <span>Hubungkan Supabase (1-Klik)</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {

@@ -1,29 +1,62 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Calendar,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardCheck,
+  Clock,
   Edit3,
+  GripVertical,
+  LayoutList,
   Plus,
+  RotateCcw,
   Search,
   Trash2,
   Wallet,
+  X,
 } from 'lucide-react';
 import { formatDateID, formatNumber, formatRupiah, todayISODate } from '../lib/format';
-import { getSupabaseClient } from '../lib/supabase';
+import {
+  computeWeightedRabProgress,
+  getProjectScheduleSummary,
+  parseProjectTimelineData,
+  parseRabTimelineMeta,
+  RabTimelineMeta,
+  serializeProjectTimelineData,
+  serializeRabTimelineMeta,
+} from '../lib/timeline';
+import {
+  createWorkerPaymentRecord,
+  deleteProjectRecord,
+  deleteRabItemRecord,
+  deleteWorkerPaymentRecord,
+  fetchProjectDetailRecords,
+  recordMaterialUsageTransaction,
+  saveProjectRecord,
+  saveRabItemRecord,
+  updateWorkerPaymentRecord,
+} from '../lib/db';
+import { extractErrorMessage } from '../lib/supabase';
 import {
   MaterialUsage,
   Project,
+  ProjectMilestone,
+  ProjectMilestoneStatus,
   ProjectRabItem,
   ProjectStatus,
+  WarehouseStock,
   WorkerPayment,
   WorkerPaymentEntry,
   WorkerPaymentStatus,
 } from '../types/database';
+import { ProjectTimelineCalendar } from './ProjectTimelineCalendar';
 import { useToast } from './Toast';
 
 interface ProjectsModuleProps {
   projects: Project[];
+  warehouseStock: WarehouseStock[];
   materialUsage: MaterialUsage[];
   selectedProjectId: string | null;
   onSelectProject: (id: string | null) => void;
@@ -31,10 +64,37 @@ interface ProjectsModuleProps {
   userId: string;
 }
 
-type ProjectSubTab = 'rab' | 'workers' | 'profit';
+type ProjectSubTab = 'timeline' | 'rab' | 'workers' | 'usage' | 'profit';
+
+const DEFAULT_PROJECT_TAB_ORDER: ProjectSubTab[] = [
+  'timeline',
+  'rab',
+  'workers',
+  'usage',
+  'profit',
+];
+const PROJECT_TAB_ORDER_STORAGE_KEY = 'konstruktrack_project_tab_order_v1';
+
+function loadSavedTabOrder(): ProjectSubTab[] {
+  if (typeof window === 'undefined') return DEFAULT_PROJECT_TAB_ORDER;
+  try {
+    const raw = window.localStorage.getItem(PROJECT_TAB_ORDER_STORAGE_KEY);
+    if (!raw) return DEFAULT_PROJECT_TAB_ORDER;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return DEFAULT_PROJECT_TAB_ORDER;
+    const valid = parsed.filter((id): id is ProjectSubTab =>
+      DEFAULT_PROJECT_TAB_ORDER.includes(id)
+    );
+    const missing = DEFAULT_PROJECT_TAB_ORDER.filter((id) => !valid.includes(id));
+    return [...valid, ...missing];
+  } catch {
+    return DEFAULT_PROJECT_TAB_ORDER;
+  }
+}
 
 export function ProjectsModule({
   projects,
+  warehouseStock,
   materialUsage,
   selectedProjectId,
   onSelectProject,
@@ -49,6 +109,7 @@ export function ProjectsModule({
   const [showProjectModal, setShowProjectModal] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [savingProject, setSavingProject] = useState(false);
+  const [projectModalError, setProjectModalError] = useState<string | null>(null);
   const [projectForm, setProjectForm] = useState({
     name: '',
     client_name: '',
@@ -61,7 +122,9 @@ export function ProjectsModule({
     description: '',
   });
 
-  // Detail State
+  // Detail State & Draggable Tab Order
+  const [tabOrder, setTabOrder] = useState<ProjectSubTab[]>(() => loadSavedTabOrder());
+  const [draggedTabId, setDraggedTabId] = useState<ProjectSubTab | null>(null);
   const [activeTab, setActiveTab] = useState<ProjectSubTab>('rab');
   const [rabItems, setRabItems] = useState<ProjectRabItem[]>([]);
   const [workerPayments, setWorkerPayments] = useState<WorkerPayment[]>([]);
@@ -77,8 +140,12 @@ export function ProjectsModule({
     volume: '1',
     unit: 'ls',
     unit_price: '',
+    start_date: '',
+    target_date: '',
     notes: '',
   });
+  const [rabProgressDrafts, setRabProgressDrafts] = useState<Record<string, number>>({});
+  const [savingRabTimelineId, setSavingRabTimelineId] = useState<string | null>(null);
 
   // Worker Form State
   const [showWorkerForm, setShowWorkerForm] = useState(false);
@@ -103,10 +170,80 @@ export function ProjectsModule({
   });
   const [expandedWorkerIds, setExpandedWorkerIds] = useState<Record<string, boolean>>({});
 
+  // Project Material Usage Form State
+  const [usageStockId, setUsageStockId] = useState('');
+  const [usageQty, setUsageQty] = useState('');
+  const [usageDate, setUsageDate] = useState(todayISODate());
+  const [usageTakenBy, setUsageTakenBy] = useState('');
+  const [usageNotes, setUsageNotes] = useState('');
+  const [savingUsage, setSavingUsage] = useState(false);
+
+  // Timeline & Progress Tab State
+  const [timelineViewMode, setTimelineViewMode] = useState<'list' | 'calendar'>('list');
+  const [showScheduleModal, setShowScheduleModal] = useState(false);
+  const [timelineForm, setTimelineForm] = useState({
+    start_date: '',
+    deadline: '',
+    status: ProjectStatus.BERJALAN,
+    progress: '0',
+    notes: '',
+  });
+  const [savingTimeline, setSavingTimeline] = useState(false);
+  const [showMilestoneForm, setShowMilestoneForm] = useState(false);
+  const [editingMilestone, setEditingMilestone] = useState<ProjectMilestone | null>(null);
+  const [savingMilestone, setSavingMilestone] = useState(false);
+  const [milestoneForm, setMilestoneForm] = useState({
+    title: '',
+    start_date: todayISODate(),
+    target_date: '',
+    status: ProjectMilestoneStatus.BELUM_MULAI,
+    notes: '',
+  });
+
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) || null,
     [projects, selectedProjectId]
   );
+
+  const selectedTimelineData = useMemo(
+    () => parseProjectTimelineData(selectedProject?.description),
+    [selectedProject?.description]
+  );
+
+  const selectedSchedule = useMemo(
+    () => (selectedProject ? getProjectScheduleSummary(selectedProject) : null),
+    [selectedProject]
+  );
+
+  const rabProgressSummary = useMemo(
+    () => computeWeightedRabProgress(rabItems),
+    [rabItems]
+  );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PROJECT_TAB_ORDER_STORAGE_KEY, JSON.stringify(tabOrder));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [tabOrder]);
+
+  const reorderProjectTabs = (sourceId: ProjectSubTab, targetId: ProjectSubTab) => {
+    if (sourceId === targetId) return;
+    setTabOrder((prev) => {
+      const fromIdx = prev.indexOf(sourceId);
+      const toIdx = prev.indexOf(targetId);
+      if (fromIdx === -1 || toIdx === -1) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const resetTabOrder = () => {
+    setTabOrder(DEFAULT_PROJECT_TAB_ORDER);
+  };
 
   const filteredProjects = useMemo(() => {
     return projects.filter((p) => {
@@ -122,28 +259,13 @@ export function ProjectsModule({
   }, [projects, search, statusFilter]);
 
   const loadProjectDetail = async (projectId: string) => {
-    const client = getSupabaseClient();
-    if (!client) return;
     setLoadingDetail(true);
     try {
-      const [rabRes, workerRes] = await Promise.all([
-        client
-          .from('project_rab_items')
-          .select('*')
-          .eq('project_id', projectId)
-          .order('created_at', { ascending: true }),
-        client
-          .from('worker_payments')
-          .select('*')
-          .eq('project_id', projectId)
-          .order('created_at', { ascending: true }),
-      ]);
-      if (rabRes.error) throw rabRes.error;
-      if (workerRes.error) throw workerRes.error;
-      setRabItems((rabRes.data || []) as ProjectRabItem[]);
-      setWorkerPayments((workerRes.data || []) as WorkerPayment[]);
+      const detail = await fetchProjectDetailRecords(projectId);
+      setRabItems(detail.rabItems);
+      setWorkerPayments(detail.workerPayments);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal memuat detail proyek.';
+      const msg = extractErrorMessage(err, 'Gagal memuat detail proyek.');
       showToast('error', 'Gagal Memuat Detail', msg);
     } finally {
       setLoadingDetail(false);
@@ -159,8 +281,22 @@ export function ProjectsModule({
     }
   }, [selectedProjectId]);
 
+  useEffect(() => {
+    if (selectedProject) {
+      const parsed = parseProjectTimelineData(selectedProject.description);
+      setTimelineForm({
+        start_date: selectedProject.start_date || '',
+        deadline: selectedProject.deadline || '',
+        status: selectedProject.status,
+        progress: String(selectedProject.progress),
+        notes: parsed.notes,
+      });
+    }
+  }, [selectedProject]);
+
   const openNewProjectModal = () => {
     setEditingProject(null);
+    setProjectModalError(null);
     setProjectForm({
       name: '',
       client_name: '',
@@ -177,6 +313,8 @@ export function ProjectsModule({
 
   const openEditProjectModal = (p: Project) => {
     setEditingProject(p);
+    setProjectModalError(null);
+    const parsed = parseProjectTimelineData(p.description);
     setProjectForm({
       name: p.name,
       client_name: p.client_name,
@@ -186,15 +324,13 @@ export function ProjectsModule({
       deadline: p.deadline || '',
       status: p.status,
       progress: String(p.progress),
-      description: p.description,
+      description: parsed.notes,
     });
     setShowProjectModal(true);
   };
 
   const handleSaveProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    const client = getSupabaseClient();
-    if (!client) return;
 
     const valueNum = parseFloat(projectForm.project_value || '0');
     const progressNum = Math.min(100, Math.max(0, parseInt(projectForm.progress || '0', 10)));
@@ -205,7 +341,11 @@ export function ProjectsModule({
     }
 
     setSavingProject(true);
+    setProjectModalError(null);
     try {
+      const existingMilestones = editingProject
+        ? parseProjectTimelineData(editingProject.description).milestones
+        : [];
       const payload = {
         name: projectForm.name.trim(),
         client_name: projectForm.client_name.trim(),
@@ -215,42 +355,253 @@ export function ProjectsModule({
         deadline: projectForm.deadline || null,
         status: projectForm.status,
         progress: progressNum,
-        description: projectForm.description.trim(),
+        description: serializeProjectTimelineData(projectForm.description, existingMilestones),
       };
 
-      if (editingProject) {
-        const { error } = await client.from('projects').update(payload).eq('id', editingProject.id);
-        if (error) throw error;
-        showToast('success', 'Proyek Diperbarui', `Data "${payload.name}" berhasil disimpan.`);
-      } else {
-        const { error } = await client
-          .from('projects')
-          .insert({ ...payload, created_by: userId });
-        if (error) throw error;
-        showToast('success', 'Proyek Ditambahkan', `Proyek baru "${payload.name}" berhasil dibuat.`);
-      }
+      await saveProjectRecord(editingProject?.id || null, payload, userId);
+      showToast(
+        'success',
+        editingProject ? 'Proyek Diperbarui' : 'Proyek Ditambahkan',
+        `Data "${payload.name}" berhasil disimpan.`
+      );
       setShowProjectModal(false);
       await onReloadAll();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan data proyek.';
+      const msg = extractErrorMessage(err, 'Gagal menyimpan data proyek.');
+      setProjectModalError(msg);
       showToast('error', 'Gagal Menyimpan', msg);
     } finally {
       setSavingProject(false);
     }
   };
 
+  // Timeline & Progress Handlers
+  const persistProjectTimeline = async (
+    project: Project,
+    overrides: Partial<{
+      start_date: string | null;
+      deadline: string | null;
+      status: ProjectStatus;
+      progress: number;
+      description: string;
+    }>
+  ) => {
+    await saveProjectRecord(
+      project.id,
+      {
+        name: project.name,
+        client_name: project.client_name,
+        address: project.address,
+        project_value: Number(project.project_value),
+        start_date: overrides.start_date !== undefined ? overrides.start_date : project.start_date,
+        deadline: overrides.deadline !== undefined ? overrides.deadline : project.deadline,
+        status: overrides.status !== undefined ? overrides.status : project.status,
+        progress: overrides.progress !== undefined ? overrides.progress : project.progress,
+        description:
+          overrides.description !== undefined ? overrides.description : project.description,
+      },
+      userId
+    );
+  };
+
+  const handleSaveTimelineProgress = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProject) return;
+
+    const progressNum = Math.min(
+      100,
+      Math.max(0, parseInt(timelineForm.progress || '0', 10) || 0)
+    );
+
+    setSavingTimeline(true);
+    try {
+      const nextDescription = serializeProjectTimelineData(
+        timelineForm.notes,
+        selectedTimelineData.milestones
+      );
+      await persistProjectTimeline(selectedProject, {
+        start_date: timelineForm.start_date || null,
+        deadline: timelineForm.deadline || null,
+        status: timelineForm.status,
+        progress: progressNum,
+        description: nextDescription,
+      });
+      showToast(
+        'success',
+        'Timeline & Progress Diperbarui',
+        `${selectedProject.name} — Progress ${progressNum}% (${timelineForm.status}).`
+      );
+      setShowScheduleModal(false);
+      await onReloadAll();
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Gagal memperbarui timeline dan progress proyek.');
+      showToast('error', 'Gagal Menyimpan', msg);
+    } finally {
+      setSavingTimeline(false);
+    }
+  };
+
+  const openNewMilestone = () => {
+    setEditingMilestone(null);
+    setMilestoneForm({
+      title: '',
+      start_date: selectedProject?.start_date || todayISODate(),
+      target_date: selectedProject?.deadline || '',
+      status: ProjectMilestoneStatus.BELUM_MULAI,
+      notes: '',
+    });
+    setShowMilestoneForm(true);
+  };
+
+  const openEditMilestone = (m: ProjectMilestone) => {
+    setEditingMilestone(m);
+    setMilestoneForm({
+      title: m.title,
+      start_date: m.start_date,
+      target_date: m.target_date,
+      status: m.status,
+      notes: m.notes,
+    });
+    setShowMilestoneForm(true);
+  };
+
+  const handleSaveMilestone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProject) return;
+    if (!milestoneForm.title.trim()) {
+      showToast('error', 'Nama Tahapan Kosong', 'Masukkan nama tahapan timeline proyek.');
+      return;
+    }
+
+    const updatedMilestones: ProjectMilestone[] = editingMilestone
+      ? selectedTimelineData.milestones.map((m) =>
+          m.id === editingMilestone.id
+            ? {
+                ...m,
+                title: milestoneForm.title.trim(),
+                start_date: milestoneForm.start_date,
+                target_date: milestoneForm.target_date,
+                status: milestoneForm.status,
+                notes: milestoneForm.notes.trim(),
+              }
+            : m
+        )
+      : [
+          ...selectedTimelineData.milestones,
+          {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            title: milestoneForm.title.trim(),
+            start_date: milestoneForm.start_date,
+            target_date: milestoneForm.target_date,
+            status: milestoneForm.status,
+            notes: milestoneForm.notes.trim(),
+          },
+        ];
+
+    setSavingMilestone(true);
+    try {
+      const nextDescription = serializeProjectTimelineData(
+        selectedTimelineData.notes,
+        updatedMilestones
+      );
+      await persistProjectTimeline(selectedProject, { description: nextDescription });
+      showToast(
+        'success',
+        editingMilestone ? 'Tahapan Diperbarui' : 'Tahapan Ditambahkan',
+        milestoneForm.title.trim()
+      );
+      setShowMilestoneForm(false);
+      await onReloadAll();
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Gagal menyimpan tahapan timeline.');
+      showToast('error', 'Gagal Menyimpan', msg);
+    } finally {
+      setSavingMilestone(false);
+    }
+  };
+
+  const handleChangeMilestoneStatus = async (
+    milestone: ProjectMilestone,
+    nextStatus: ProjectMilestoneStatus
+  ) => {
+    if (!selectedProject) return;
+    const updatedMilestones = selectedTimelineData.milestones.map((m) =>
+      m.id === milestone.id ? { ...m, status: nextStatus } : m
+    );
+    try {
+      const nextDescription = serializeProjectTimelineData(
+        selectedTimelineData.notes,
+        updatedMilestones
+      );
+      await persistProjectTimeline(selectedProject, { description: nextDescription });
+      showToast('success', 'Status Tahapan Diperbarui', `${milestone.title} → ${nextStatus}`);
+      await onReloadAll();
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Gagal mengubah status tahapan.');
+      showToast('error', 'Gagal Memperbarui', msg);
+    }
+  };
+
+  const handleDeleteMilestone = async (milestone: ProjectMilestone) => {
+    if (!selectedProject) return;
+    const updatedMilestones = selectedTimelineData.milestones.filter(
+      (m) => m.id !== milestone.id
+    );
+    try {
+      const nextDescription = serializeProjectTimelineData(
+        selectedTimelineData.notes,
+        updatedMilestones
+      );
+      await persistProjectTimeline(selectedProject, { description: nextDescription });
+      showToast('success', 'Tahapan Dihapus', milestone.title);
+      await onReloadAll();
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Gagal menghapus tahapan.');
+      showToast('error', 'Gagal Menghapus', msg);
+    }
+  };
+
+  const handleSyncProgressFromMilestones = async () => {
+    if (!selectedProject || selectedTimelineData.milestones.length === 0) return;
+    const total = selectedTimelineData.milestones.length;
+    const done = selectedTimelineData.milestones.filter(
+      (m) => m.status === ProjectMilestoneStatus.SELESAI
+    ).length;
+    const computedPct = Math.round((done / total) * 100);
+    setSavingTimeline(true);
+    try {
+      await persistProjectTimeline(selectedProject, {
+        progress: computedPct,
+        status:
+          computedPct === 100
+            ? ProjectStatus.SELESAI
+            : selectedProject.status === ProjectStatus.PERENCANAAN && computedPct > 0
+              ? ProjectStatus.BERJALAN
+              : selectedProject.status,
+      });
+      showToast(
+        'success',
+        'Progress Disinkronkan',
+        `${done} dari ${total} tahapan selesai (${computedPct}%).`
+      );
+      await onReloadAll();
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Gagal menyinkronkan progress proyek.');
+      showToast('error', 'Gagal Sinkronisasi', msg);
+    } finally {
+      setSavingTimeline(false);
+    }
+  };
+
   const handleDeleteProject = async (p: Project) => {
-    const client = getSupabaseClient();
-    if (!client) return;
     setSavingProject(true);
     try {
-      const { error } = await client.from('projects').delete().eq('id', p.id);
-      if (error) throw error;
+      await deleteProjectRecord(p.id);
       showToast('success', 'Proyek Dihapus', `Proyek "${p.name}" telah dihapus.`);
       if (selectedProjectId === p.id) onSelectProject(null);
       await onReloadAll();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus proyek.';
+      const msg = extractErrorMessage(err, 'Gagal menghapus proyek.');
       showToast('error', 'Gagal Menghapus', msg);
     } finally {
       setSavingProject(false);
@@ -266,12 +617,15 @@ export function ProjectsModule({
       volume: '1',
       unit: 'ls',
       unit_price: '',
+      start_date: selectedProject?.start_date || todayISODate(),
+      target_date: selectedProject?.deadline || '',
       notes: '',
     });
     setShowRabForm(true);
   };
 
   const openEditRab = (item: ProjectRabItem) => {
+    const parsed = parseRabTimelineMeta(item.notes);
     setEditingRab(item);
     setRabForm({
       category: item.category,
@@ -279,7 +633,9 @@ export function ProjectsModule({
       volume: String(item.volume),
       unit: item.unit,
       unit_price: String(item.unit_price),
-      notes: item.notes,
+      start_date: parsed.meta.start_date,
+      target_date: parsed.meta.target_date,
+      notes: parsed.cleanNotes,
     });
     setShowRabForm(true);
   };
@@ -287,8 +643,6 @@ export function ProjectsModule({
   const handleSaveRab = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedProject) return;
-    const client = getSupabaseClient();
-    if (!client) return;
 
     const vol = parseFloat(rabForm.volume);
     const price = parseFloat(rabForm.unit_price || '0');
@@ -299,6 +653,21 @@ export function ProjectsModule({
 
     setSavingRab(true);
     try {
+      const existingMeta = editingRab
+        ? parseRabTimelineMeta(editingRab.notes).meta
+        : {
+            start_date: '',
+            target_date: '',
+            progress: 0,
+            status: ProjectMilestoneStatus.BELUM_MULAI,
+          };
+
+      const serializedNotes = serializeRabTimelineMeta(rabForm.notes, {
+        ...existingMeta,
+        start_date: rabForm.start_date,
+        target_date: rabForm.target_date,
+      });
+
       const payload = {
         project_id: selectedProject.id,
         category: rabForm.category.trim() || 'Umum',
@@ -306,25 +675,19 @@ export function ProjectsModule({
         volume: vol,
         unit: rabForm.unit.trim() || 'ls',
         unit_price: Number.isNaN(price) ? 0 : price,
-        notes: rabForm.notes.trim(),
+        notes: serializedNotes,
       };
 
-      if (editingRab) {
-        const { error } = await client
-          .from('project_rab_items')
-          .update(payload)
-          .eq('id', editingRab.id);
-        if (error) throw error;
-        showToast('success', 'Item RAB Diperbarui', payload.item_name);
-      } else {
-        const { error } = await client.from('project_rab_items').insert(payload);
-        if (error) throw error;
-        showToast('success', 'Item RAB Ditambahkan', payload.item_name);
-      }
+      await saveRabItemRecord(editingRab?.id || null, payload);
+      showToast(
+        'success',
+        editingRab ? 'Item RAB Diperbarui' : 'Item RAB Ditambahkan',
+        payload.item_name
+      );
       setShowRabForm(false);
       await loadProjectDetail(selectedProject.id);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan item RAB.';
+      const msg = extractErrorMessage(err, 'Gagal menyimpan item RAB.');
       showToast('error', 'Gagal Menyimpan RAB', msg);
     } finally {
       setSavingRab(false);
@@ -333,16 +696,125 @@ export function ProjectsModule({
 
   const handleDeleteRab = async (id: string) => {
     if (!selectedProject) return;
-    const client = getSupabaseClient();
-    if (!client) return;
     try {
-      const { error } = await client.from('project_rab_items').delete().eq('id', id);
-      if (error) throw error;
+      await deleteRabItemRecord(id);
+      const remainingItems = rabItems.filter((r) => r.id !== id);
+      setRabItems(remainingItems);
+      if (remainingItems.length > 0) {
+        const nextSummary = computeWeightedRabProgress(remainingItems);
+        await persistProjectTimeline(selectedProject, { progress: nextSummary.weightedPct });
+        await onReloadAll();
+      }
       showToast('success', 'Item RAB Dihapus');
       await loadProjectDetail(selectedProject.id);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus item RAB.';
+      const msg = extractErrorMessage(err, 'Gagal menghapus item RAB.');
       showToast('error', 'Gagal Menghapus', msg);
+    }
+  };
+
+  const handleUpdateRabTimeline = async (
+    item: ProjectRabItem,
+    patch: Partial<RabTimelineMeta>,
+    syncProjectProgress = true
+  ) => {
+    if (!selectedProject) return;
+    const { cleanNotes, meta } = parseRabTimelineMeta(item.notes);
+
+    let nextProgress = patch.progress !== undefined ? patch.progress : meta.progress;
+    let nextStatus = patch.status !== undefined ? patch.status : meta.status;
+
+    if (patch.status === ProjectMilestoneStatus.SELESAI && patch.progress === undefined) {
+      nextProgress = 100;
+    } else if (
+      patch.status === ProjectMilestoneStatus.BELUM_MULAI &&
+      patch.progress === undefined
+    ) {
+      nextProgress = 0;
+    } else if (patch.progress !== undefined && patch.status === undefined) {
+      if (nextProgress >= 100) nextStatus = ProjectMilestoneStatus.SELESAI;
+      else if (nextProgress <= 0) nextStatus = ProjectMilestoneStatus.BELUM_MULAI;
+      else nextStatus = ProjectMilestoneStatus.BERJALAN;
+    }
+
+    const nextMeta: RabTimelineMeta = {
+      start_date: patch.start_date !== undefined ? patch.start_date : meta.start_date,
+      target_date: patch.target_date !== undefined ? patch.target_date : meta.target_date,
+      progress: Math.min(100, Math.max(0, Math.round(nextProgress))),
+      status: nextStatus,
+    };
+
+    const nextNotes = serializeRabTimelineMeta(cleanNotes, nextMeta);
+    const optimisticRabItems = rabItems.map((r) =>
+      r.id === item.id ? { ...r, notes: nextNotes } : r
+    );
+    setRabItems(optimisticRabItems);
+    setSavingRabTimelineId(item.id);
+
+    try {
+      await saveRabItemRecord(item.id, {
+        project_id: item.project_id,
+        category: item.category,
+        item_name: item.item_name,
+        volume: Number(item.volume),
+        unit: item.unit,
+        unit_price: Number(item.unit_price),
+        notes: nextNotes,
+      });
+
+      if (syncProjectProgress) {
+        const nextSummary = computeWeightedRabProgress(optimisticRabItems);
+        const nextProjectStatus =
+          nextSummary.weightedPct >= 100
+            ? ProjectStatus.SELESAI
+            : selectedProject.status === ProjectStatus.PERENCANAAN && nextSummary.weightedPct > 0
+              ? ProjectStatus.BERJALAN
+              : selectedProject.status === ProjectStatus.SELESAI && nextSummary.weightedPct < 100
+                ? ProjectStatus.BERJALAN
+                : selectedProject.status;
+
+        await persistProjectTimeline(selectedProject, {
+          progress: nextSummary.weightedPct,
+          status: nextProjectStatus,
+        });
+        await onReloadAll();
+      }
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Gagal memperbarui timeline item RAB.');
+      showToast('error', 'Gagal Menyimpan', msg);
+      await loadProjectDetail(selectedProject.id);
+    } finally {
+      setSavingRabTimelineId(null);
+    }
+  };
+
+  const handleApplyWeightedRabProgress = async () => {
+    if (!selectedProject || !rabProgressSummary.hasItems) return;
+    setSavingTimeline(true);
+    try {
+      const nextStatus =
+        rabProgressSummary.weightedPct >= 100
+          ? ProjectStatus.SELESAI
+          : selectedProject.status === ProjectStatus.PERENCANAAN &&
+              rabProgressSummary.weightedPct > 0
+            ? ProjectStatus.BERJALAN
+            : selectedProject.status;
+
+      await persistProjectTimeline(selectedProject, {
+        progress: rabProgressSummary.weightedPct,
+        status: nextStatus,
+      });
+      showToast(
+        'success',
+        'Progress Proyek Diperbarui',
+        `Progress proyek dihitung terbobot dari Item & RAB menjadi ${rabProgressSummary.weightedPct}%.`
+      );
+      await onReloadAll();
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Gagal memperbarui progress dari RAB.');
+      showToast('error', 'Gagal Menyimpan', msg);
+    } finally {
+      setSavingTimeline(false);
     }
   };
 
@@ -350,8 +822,6 @@ export function ProjectsModule({
   const handleSaveWorker = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedProject) return;
-    const client = getSupabaseClient();
-    if (!client) return;
 
     const contractVal = parseFloat(workerForm.contract_value || '0');
     const dpVal = parseFloat(workerForm.initial_dp || '0');
@@ -382,7 +852,7 @@ export function ProjectsModule({
 
     setSavingWorker(true);
     try {
-      const { error } = await client.from('worker_payments').insert({
+      await createWorkerPaymentRecord({
         project_id: selectedProject.id,
         worker_name: workerForm.worker_name.trim(),
         work_scope: workerForm.work_scope.trim(),
@@ -391,7 +861,6 @@ export function ProjectsModule({
         payment_status: status,
         payment_history: history,
       });
-      if (error) throw error;
       showToast('success', 'Kontrak Tukang Disimpan', workerForm.worker_name.trim());
       setShowWorkerForm(false);
       setWorkerForm({
@@ -404,7 +873,7 @@ export function ProjectsModule({
       });
       await loadProjectDetail(selectedProject.id);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan kontrak tukang.';
+      const msg = extractErrorMessage(err, 'Gagal menyimpan kontrak tukang.');
       showToast('error', 'Gagal Menyimpan', msg);
     } finally {
       setSavingWorker(false);
@@ -425,8 +894,6 @@ export function ProjectsModule({
   const handleSavePaymentTx = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedProject || !payingWorker) return;
-    const client = getSupabaseClient();
-    if (!client) return;
 
     const amount = parseFloat(paymentTxForm.amount || '0');
     if (Number.isNaN(amount) || amount <= 0) {
@@ -451,15 +918,11 @@ export function ProjectsModule({
 
     setSavingPaymentTx(true);
     try {
-      const { error } = await client
-        .from('worker_payments')
-        .update({
-          total_paid: newTotalPaid,
-          payment_status: newStatus,
-          payment_history: updatedHistory,
-        })
-        .eq('id', payingWorker.id);
-      if (error) throw error;
+      await updateWorkerPaymentRecord(payingWorker.id, {
+        total_paid: newTotalPaid,
+        payment_status: newStatus,
+        payment_history: updatedHistory,
+      });
       showToast(
         'success',
         'Pembayaran Dicatat',
@@ -468,7 +931,7 @@ export function ProjectsModule({
       setPayingWorker(null);
       await loadProjectDetail(selectedProject.id);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal mencatat pembayaran.';
+      const msg = extractErrorMessage(err, 'Gagal mencatat pembayaran.');
       showToast('error', 'Gagal Menyimpan', msg);
     } finally {
       setSavingPaymentTx(false);
@@ -477,16 +940,77 @@ export function ProjectsModule({
 
   const handleDeleteWorker = async (worker: WorkerPayment) => {
     if (!selectedProject) return;
-    const client = getSupabaseClient();
-    if (!client) return;
     try {
-      const { error } = await client.from('worker_payments').delete().eq('id', worker.id);
-      if (error) throw error;
+      await deleteWorkerPaymentRecord(worker.id);
       showToast('success', 'Data Tukang Dihapus', worker.worker_name);
       await loadProjectDetail(selectedProject.id);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus data tukang.';
+      const msg = extractErrorMessage(err, 'Gagal menghapus data tukang.');
       showToast('error', 'Gagal Menghapus', msg);
+    }
+  };
+
+  // Material Usage Handlers (inside Project)
+  const selectedUsageStock = useMemo(
+    () => warehouseStock.find((s) => s.id === usageStockId) || null,
+    [warehouseStock, usageStockId]
+  );
+  const usageQtyNum = parseFloat(usageQty || '0');
+  const usageExceedsStock =
+    selectedUsageStock !== null &&
+    !Number.isNaN(usageQtyNum) &&
+    usageQtyNum > Number(selectedUsageStock.quantity);
+  const usageEstimatedCost =
+    selectedUsageStock !== null && !Number.isNaN(usageQtyNum) && usageQtyNum > 0
+      ? usageQtyNum * Number(selectedUsageStock.unit_price)
+      : 0;
+
+  const handleSubmitProjectUsage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProject) return;
+    if (!selectedUsageStock) {
+      showToast('error', 'Material Belum Dipilih', 'Pilih material dari stok gudang.');
+      return;
+    }
+    if (Number.isNaN(usageQtyNum) || usageQtyNum <= 0) {
+      showToast('error', 'Jumlah Tidak Valid', 'Jumlah pengambilan harus lebih dari 0.');
+      return;
+    }
+    if (usageQtyNum > Number(selectedUsageStock.quantity)) {
+      showToast(
+        'error',
+        'Stok Tidak Mencukupi',
+        `Stok tersedia hanya ${formatNumber(selectedUsageStock.quantity)} ${selectedUsageStock.unit}.`
+      );
+      return;
+    }
+
+    setSavingUsage(true);
+    try {
+      await recordMaterialUsageTransaction({
+        projectId: selectedProject.id,
+        stock: selectedUsageStock,
+        quantity: usageQtyNum,
+        usageDate: usageDate || todayISODate(),
+        takenBy: usageTakenBy,
+        notes: usageNotes,
+        userId,
+      });
+      showToast(
+        'success',
+        'Penggunaan Bahan Dicatat',
+        `${formatNumber(usageQtyNum)} ${selectedUsageStock.unit} ${selectedUsageStock.item_name} diambil dari Gudang dan masuk ke realisasi biaya proyek.`
+      );
+      setUsageStockId('');
+      setUsageQty('');
+      setUsageTakenBy('');
+      setUsageNotes('');
+      await onReloadAll();
+    } catch (err) {
+      const msg = extractErrorMessage(err, 'Gagal mencatat penggunaan bahan.');
+      showToast('error', 'Gagal Memproses', msg);
+    } finally {
+      setSavingUsage(false);
     }
   };
 
@@ -604,80 +1128,118 @@ export function ProjectsModule({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
-                    {filteredProjects.map((p) => (
-                      <tr key={p.id} className="hover:bg-slate-50/80 transition-colors">
-                        <td className="py-3.5 px-4">
-                          <button
-                            type="button"
-                            onClick={() => onSelectProject(p.id)}
-                            className="text-left font-semibold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer"
-                          >
-                            {p.name}
-                          </button>
-                          <p className="text-xs text-slate-500 mt-0.5">{p.address || 'Alamat belum diisi'}</p>
-                        </td>
-                        <td className="py-3.5 px-4 text-slate-700">{p.client_name}</td>
-                        <td className="py-3.5 px-4 text-xs">
-                          <p
-                            className={`font-medium ${
-                              p.status === ProjectStatus.SELESAI
-                                ? 'text-emerald-700'
-                                : p.status === ProjectStatus.TERTUNDA
-                                  ? 'text-amber-700'
-                                  : 'text-blue-700'
-                            }`}
-                          >
-                            {p.status}
-                          </p>
-                          <p className="text-slate-500 mt-0.5 tabular-nums">
-                            {formatDateID(p.start_date)} – {formatDateID(p.deadline)}
-                          </p>
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono tabular-nums font-medium text-slate-900">
-                          {formatRupiah(p.project_value)}
-                        </td>
-                        <td className="py-3.5 px-4">
-                          <div className="flex items-center gap-2">
-                            <div className="h-2 flex-1 rounded-full bg-slate-100 overflow-hidden">
-                              <div
-                                className="h-full bg-blue-700 rounded-full"
-                                style={{ width: `${p.progress}%` }}
-                              />
-                            </div>
-                            <span className="text-xs font-mono tabular-nums text-slate-700 w-9 text-right">
-                              {p.progress}%
-                            </span>
-                          </div>
-                        </td>
-                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
+                    {filteredProjects.map((p) => {
+                      const schedule = getProjectScheduleSummary(p);
+                      const parsed = parseProjectTimelineData(p.description);
+                      const doneMilestones = parsed.milestones.filter(
+                        (m) => m.status === ProjectMilestoneStatus.SELESAI
+                      ).length;
+                      const pct = Math.min(100, Math.max(0, p.progress));
+
+                      return (
+                        <tr key={p.id} className="hover:bg-slate-50/80 transition-colors">
+                          <td className="py-3.5 px-4">
                             <button
                               type="button"
                               onClick={() => onSelectProject(p.id)}
-                              className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                              className="text-left font-semibold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer"
                             >
-                              Detail
+                              {p.name}
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => openEditProjectModal(p)}
-                              aria-label={`Edit ${p.name}`}
-                              className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
-                            >
-                              <Edit3 className="h-4 w-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteProject(p)}
-                              aria-label={`Hapus ${p.name}`}
-                              className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-700 cursor-pointer"
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                            <p className="text-xs text-slate-500 mt-0.5">
+                              {p.address || 'Alamat belum diisi'}
+                            </p>
+                          </td>
+                          <td className="py-3.5 px-4 text-slate-700">{p.client_name}</td>
+                          <td className="py-3.5 px-4 text-xs">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`font-medium ${
+                                  p.status === ProjectStatus.SELESAI
+                                    ? 'text-emerald-700'
+                                    : p.status === ProjectStatus.TERTUNDA
+                                      ? 'text-amber-700'
+                                      : 'text-blue-700'
+                                }`}
+                              >
+                                {p.status}
+                              </span>
+                              <span className="text-slate-300">·</span>
+                              <span
+                                className={`font-medium tabular-nums ${
+                                  schedule.tone === 'red'
+                                    ? 'text-red-600'
+                                    : schedule.tone === 'emerald'
+                                      ? 'text-emerald-700'
+                                      : schedule.tone === 'amber'
+                                        ? 'text-amber-700'
+                                        : 'text-slate-500'
+                                }`}
+                              >
+                                {schedule.scheduleLabel}
+                              </span>
+                            </div>
+                            <p className="text-slate-500 mt-0.5 tabular-nums">
+                              {formatDateID(p.start_date)} – {formatDateID(p.deadline)}
+                              {parsed.milestones.length > 0 && (
+                                <span className="ml-2 text-slate-600">
+                                  ({doneMilestones}/{parsed.milestones.length} tahap)
+                                </span>
+                              )}
+                            </p>
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono tabular-nums font-medium text-slate-900">
+                            {formatRupiah(p.project_value)}
+                          </td>
+                          <td className="py-3.5 px-4">
+                            <div className="flex items-center gap-2">
+                              <div className="h-2 flex-1 rounded-full bg-slate-100 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    p.status === ProjectStatus.SELESAI || pct === 100
+                                      ? 'bg-emerald-600'
+                                      : p.status === ProjectStatus.TERTUNDA
+                                        ? 'bg-amber-500'
+                                        : 'bg-blue-700'
+                                  }`}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                              <span className="text-xs font-mono tabular-nums text-slate-700 w-9 text-right">
+                                {pct}%
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => onSelectProject(p.id)}
+                                className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                              >
+                                Detail
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditProjectModal(p)}
+                                aria-label={`Edit ${p.name}`}
+                                className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                              >
+                                <Edit3 className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteProject(p)}
+                                aria-label={`Hapus ${p.name}`}
+                                className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -700,13 +1262,20 @@ export function ProjectsModule({
               <div>
                 <h2 className="text-xl font-bold text-slate-900">{selectedProject.name}</h2>
                 <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
-                  <span>Klien: <strong className="text-slate-700">{selectedProject.client_name}</strong></span>
+                  <span>
+                    Klien: <strong className="text-slate-700">{selectedProject.client_name}</strong>
+                  </span>
                   <span aria-hidden="true">·</span>
                   <span>{selectedProject.address || 'Alamat belum diisi'}</span>
                   <span aria-hidden="true">·</span>
-                  <span>Status: <strong className="text-blue-700">{selectedProject.status}</strong></span>
+                  <span>
+                    Status: <strong className="text-blue-700">{selectedProject.status}</strong>
+                  </span>
                   <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">Deadline: {formatDateID(selectedProject.deadline)}</span>
+                  <span className="tabular-nums">
+                    Jadwal: {formatDateID(selectedProject.start_date)} –{' '}
+                    {formatDateID(selectedProject.deadline)}
+                  </span>
                 </div>
               </div>
             </div>
@@ -736,9 +1305,27 @@ export function ProjectsModule({
               </p>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <p className="text-xs text-slate-500">Progress Fisik</p>
-              <p className="mt-1 text-lg font-bold text-blue-700 font-mono tabular-nums">
-                {selectedProject.progress}%
+              <div className="flex items-center justify-between">
+                <p className="text-xs text-slate-500">Progress Proyek</p>
+                <span className="text-xs font-bold text-blue-700 font-mono tabular-nums">
+                  {selectedProject.progress}%
+                </span>
+              </div>
+              <div className="mt-2 h-2 w-full rounded-full bg-slate-100 overflow-hidden">
+                <div
+                  className={`h-full rounded-full ${
+                    selectedProject.status === ProjectStatus.SELESAI ||
+                    selectedProject.progress === 100
+                      ? 'bg-emerald-600'
+                      : selectedProject.status === ProjectStatus.TERTUNDA
+                        ? 'bg-amber-500'
+                        : 'bg-blue-700'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(0, selectedProject.progress))}%` }}
+                />
+              </div>
+              <p className="mt-1.5 text-[11px] text-slate-500 tabular-nums">
+                {selectedSchedule?.scheduleLabel || '—'}
               </p>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -753,32 +1340,721 @@ export function ProjectsModule({
             </div>
           </div>
 
-          {/* Sub-Tabs */}
-          <div className="border-b border-slate-200 flex gap-6 overflow-x-auto">
-            {[
-              { id: 'rab', label: 'Item & RAB' },
-              { id: 'workers', label: 'Jasa Tukang Borongan' },
-              { id: 'profit', label: 'Realisasi & Laba Rugi' },
-            ].map((tab) => (
+          {/* Ringkasan Timeline & Progress Proyek */}
+          <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-2 flex-1">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <Calendar className="h-3.5 w-3.5 text-blue-700" />
+                    <span>Timeline Proyek</span>
+                  </span>
+                  <span
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                      selectedSchedule?.tone === 'red'
+                        ? 'bg-red-50 text-red-700 border border-red-200'
+                        : selectedSchedule?.tone === 'emerald'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : selectedSchedule?.tone === 'amber'
+                            ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                            : 'bg-blue-50 text-blue-700 border border-blue-200'
+                    }`}
+                  >
+                    {selectedSchedule?.scheduleLabel}
+                  </span>
+                  {rabProgressSummary.hasItems ? (
+                    <span className="text-xs text-slate-500 tabular-nums">
+                      · {rabProgressSummary.completedCount}/{rabProgressSummary.totalCount} item RAB
+                      selesai (terbobot {rabProgressSummary.weightedPct}%)
+                    </span>
+                  ) : (
+                    selectedTimelineData.milestones.length > 0 && (
+                      <span className="text-xs text-slate-500 tabular-nums">
+                        ·{' '}
+                        {
+                          selectedTimelineData.milestones.filter(
+                            (m) => m.status === ProjectMilestoneStatus.SELESAI
+                          ).length
+                        }
+                        /{selectedTimelineData.milestones.length} tahapan selesai
+                      </span>
+                    )
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1 tabular-nums">
+                      <span>Mulai: {formatDateID(selectedProject.start_date)}</span>
+                      <span>Deadline: {formatDateID(selectedProject.deadline)}</span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${
+                          selectedSchedule?.isOverdue ? 'bg-red-500' : 'bg-slate-600'
+                        }`}
+                        style={{ width: `${selectedSchedule?.elapsedPct || 0}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1 tabular-nums">
+                      <span>Progress Pekerjaan</span>
+                      <span className="font-semibold text-slate-800">
+                        {selectedProject.progress}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${
+                          selectedProject.status === ProjectStatus.SELESAI ||
+                          selectedProject.progress === 100
+                            ? 'bg-emerald-600'
+                            : 'bg-blue-700'
+                        }`}
+                        style={{
+                          width: `${Math.min(100, Math.max(0, selectedProject.progress))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {selectedTimelineData.notes && (
+                  <p className="text-xs text-slate-600 pt-0.5">
+                    <span className="font-medium text-slate-700">Catatan Jadwal:</span>{' '}
+                    {selectedTimelineData.notes}
+                  </p>
+                )}
+              </div>
+
               <button
-                key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id as ProjectSubTab)}
-                className={`pb-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
-                  activeTab === tab.id
-                    ? 'border-blue-700 text-blue-700'
-                    : 'border-transparent text-slate-500 hover:text-slate-900'
-                }`}
+                onClick={() => setActiveTab('timeline')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer self-start lg:self-center shrink-0"
               >
-                {tab.label}
+                <Clock className="h-3.5 w-3.5 text-blue-700" />
+                <span>Kelola Timeline &amp; Progress</span>
               </button>
-            ))}
+            </div>
+          </div>
+
+          {/* Draggable / Reorderable Sub-Tabs */}
+          <div className="space-y-1.5">
+            <div className="border-b border-slate-200 flex items-center justify-between gap-4">
+              <div className="flex gap-2 sm:gap-3 overflow-x-auto pb-px" role="tablist">
+                {tabOrder.map((tabId) => {
+                  const tabMeta: Record<ProjectSubTab, { label: string }> = {
+                    timeline: { label: 'Timeline & Progress' },
+                    rab: { label: `Item & RAB (${rabItems.length})` },
+                    workers: { label: 'Jasa Tukang Borongan' },
+                    usage: { label: `Penggunaan Bahan (${projectMaterialUsages.length})` },
+                    profit: { label: 'Realisasi & Laba Rugi' },
+                  };
+                  const tab = tabMeta[tabId];
+                  const isActive = activeTab === tabId;
+                  const isDragging = draggedTabId === tabId;
+
+                  return (
+                    <button
+                      key={tabId}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      draggable
+                      onDragStart={(e) => {
+                        setDraggedTabId(tabId);
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', tabId);
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                      }}
+                      onDragEnter={(e) => {
+                        e.preventDefault();
+                        if (draggedTabId && draggedTabId !== tabId) {
+                          reorderProjectTabs(draggedTabId, tabId);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setDraggedTabId(null);
+                      }}
+                      onDragEnd={() => setDraggedTabId(null)}
+                      onClick={() => setActiveTab(tabId)}
+                      title="Geser tab ini ke kiri/kanan untuk mengubah posisi"
+                      className={`group inline-flex items-center gap-1.5 px-2.5 pb-3 pt-1 text-sm font-medium border-b-2 transition-all whitespace-nowrap cursor-pointer select-none ${
+                        isActive
+                          ? 'border-blue-700 text-blue-700'
+                          : 'border-transparent text-slate-500 hover:text-slate-900'
+                      } ${isDragging ? 'opacity-45 bg-slate-100 rounded-t-md' : ''}`}
+                    >
+                      <GripVertical className="h-3.5 w-3.5 text-slate-300 group-hover:text-slate-500 cursor-grab active:cursor-grabbing shrink-0" />
+                      <span>{tab.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {tabOrder.join(',') !== DEFAULT_PROJECT_TAB_ORDER.join(',') && (
+                <button
+                  type="button"
+                  onClick={resetTabOrder}
+                  title="Kembalikan urutan tab ke bawaan"
+                  className="hidden sm:inline-flex items-center gap-1 pb-2.5 text-[11px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer shrink-0"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Reset Tab</span>
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Tips: Klik dan geser (drag) tab di atas untuk menyusun letak menu sesuai urutan kerja Anda.
+            </p>
           </div>
 
           {loadingDetail ? (
             <div className="h-48 rounded-xl border border-slate-200 bg-white animate-pulse" />
           ) : (
             <>
+              {/* SUB-TAB 0: TIMELINE & PROGRESS PROYEK (BERBASIS ITEM & RAB) */}
+              {activeTab === 'timeline' && (
+                <div className="space-y-5">
+                  <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-base font-semibold text-slate-900">
+                        Timeline &amp; Progress Berdasarkan Item &amp; RAB
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Setiap item pekerjaan yang diinput di tab Item &amp; RAB otomatis tampil lengkap dengan bobot biaya, daftar jadwal, dan tampilan kalender.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {/* Switcher Tampilan Daftar vs Kalender */}
+                      <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setTimelineViewMode('list')}
+                          className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                            timelineViewMode === 'list'
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <LayoutList className="h-3.5 w-3.5" />
+                          <span>Daftar</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTimelineViewMode('calendar')}
+                          className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                            timelineViewMode === 'calendar'
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <Calendar className="h-3.5 w-3.5" />
+                          <span>Kalender</span>
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowScheduleModal(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <Clock className="h-3.5 w-3.5 text-blue-700" />
+                        <span>Jadwal &amp; Progress Proyek</span>
+                      </button>
+
+                      {rabProgressSummary.hasItems && (
+                        <button
+                          type="button"
+                          onClick={handleApplyWeightedRabProgress}
+                          disabled={savingTimeline}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                          <span>Terapkan Bobot ({rabProgressSummary.weightedPct}%)</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab('rab');
+                          openNewRab();
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
+                      >
+                        <Plus className="h-4 w-4" />
+                        <span>Tambah Item RAB</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {rabItems.length === 0 && timelineViewMode === 'list' ? (
+                    <div className="rounded-xl border border-slate-200 bg-white p-10 text-center">
+                      <Calendar className="h-9 w-9 text-slate-300 mx-auto" />
+                      <p className="mt-2.5 text-sm font-semibold text-slate-800">
+                        Belum ada Item &amp; RAB di proyek ini
+                      </p>
+                      <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+                        Timeline dan progress proyek dihitung otomatis berdasarkan daftar Item &amp; RAB. Tambahkan item pekerjaan terlebih dahulu di tab Item &amp; RAB.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab('rab');
+                          openNewRab();
+                        }}
+                        className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
+                      >
+                        <Plus className="h-4 w-4" />
+                        <span>Input Item &amp; RAB Sekarang</span>
+                      </button>
+                    </div>
+                  ) : timelineViewMode === 'calendar' ? (
+                    <ProjectTimelineCalendar
+                      project={selectedProject}
+                      rabItems={rabItems}
+                      milestones={selectedTimelineData.milestones}
+                      totalRab={totalRab}
+                      onUpdateRabTimeline={(item, patch) => handleUpdateRabTimeline(item, patch)}
+                      onOpenRabTab={() => {
+                        setActiveTab('rab');
+                        openNewRab();
+                      }}
+                    />
+                  ) : (
+                    <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                      <div className="border-b border-slate-200 bg-slate-50 px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-slate-700 tabular-nums">
+                          {rabProgressSummary.completedCount} dari {rabProgressSummary.totalCount}{' '}
+                          item pekerjaan selesai
+                        </span>
+                        <span className="font-semibold text-blue-700 font-mono tabular-nums">
+                          Progress Terbobot RAB: {rabProgressSummary.weightedPct}%
+                        </span>
+                      </div>
+                      <div className="divide-y divide-slate-100">
+                          {rabItems.map((item, idx) => {
+                            const parsedMeta = parseRabTimelineMeta(item.notes);
+                            const currentProgress =
+                              rabProgressDrafts[item.id] !== undefined
+                                ? rabProgressDrafts[item.id]
+                                : parsedMeta.meta.progress;
+                            const weightPct =
+                              totalRab > 0
+                                ? (Number(item.total_price || 0) / totalRab) * 100
+                                : 100 / rabItems.length;
+                            const isBusy = savingRabTimelineId === item.id;
+
+                            return (
+                              <div key={item.id} className="p-4 sm:p-5 space-y-3">
+                                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                                  <div className="flex items-start gap-3">
+                                    <div
+                                      className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                                        parsedMeta.meta.status === ProjectMilestoneStatus.SELESAI
+                                          ? 'bg-emerald-100 text-emerald-700'
+                                          : parsedMeta.meta.status ===
+                                              ProjectMilestoneStatus.BERJALAN
+                                            ? 'bg-blue-100 text-blue-700'
+                                            : 'bg-slate-100 text-slate-600'
+                                      }`}
+                                    >
+                                      {idx + 1}
+                                    </div>
+                                    <div>
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-[11px] font-medium text-slate-500">
+                                          {item.category}
+                                        </span>
+                                        <span className="text-slate-300">·</span>
+                                        <span className="text-[11px] font-mono font-semibold text-blue-700 tabular-nums">
+                                          Bobot {weightPct.toFixed(1)}%
+                                        </span>
+                                      </div>
+                                      <p className="text-sm font-semibold text-slate-900 mt-0.5">
+                                        {item.item_name}
+                                      </p>
+                                      <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                                        Vol: {formatNumber(item.volume)} {item.unit} · Anggaran:{' '}
+                                        <span className="font-mono font-medium text-slate-700">
+                                          {formatRupiah(item.total_price)}
+                                        </span>
+                                      </p>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex items-center gap-2 self-end sm:self-start">
+                                    <select
+                                      value={parsedMeta.meta.status}
+                                      disabled={isBusy}
+                                      onChange={(e) =>
+                                        handleUpdateRabTimeline(item, {
+                                          status: e.target.value as ProjectMilestoneStatus,
+                                        })
+                                      }
+                                      aria-label={`Status ${item.item_name}`}
+                                      className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer focus:outline-none ${
+                                        parsedMeta.meta.status === ProjectMilestoneStatus.SELESAI
+                                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                          : parsedMeta.meta.status ===
+                                              ProjectMilestoneStatus.BERJALAN
+                                            ? 'border-blue-200 bg-blue-50 text-blue-700'
+                                            : 'border-slate-200 bg-white text-slate-600'
+                                      }`}
+                                    >
+                                      {Object.values(ProjectMilestoneStatus).map((st) => (
+                                        <option key={st} value={st}>
+                                          {st}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center pt-1">
+                                  <div className="md:col-span-3">
+                                    <label className="block text-[11px] text-slate-500 mb-1">
+                                      Mulai
+                                    </label>
+                                    <input
+                                      type="date"
+                                      value={parsedMeta.meta.start_date}
+                                      disabled={isBusy}
+                                      onChange={(e) =>
+                                        handleUpdateRabTimeline(
+                                          item,
+                                          { start_date: e.target.value },
+                                          false
+                                        )
+                                      }
+                                      className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                                    />
+                                  </div>
+                                  <div className="md:col-span-3">
+                                    <label className="block text-[11px] text-slate-500 mb-1">
+                                      Target Selesai
+                                    </label>
+                                    <input
+                                      type="date"
+                                      value={parsedMeta.meta.target_date}
+                                      disabled={isBusy}
+                                      onChange={(e) =>
+                                        handleUpdateRabTimeline(
+                                          item,
+                                          { target_date: e.target.value },
+                                          false
+                                        )
+                                      }
+                                      className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                                    />
+                                  </div>
+                                  <div className="md:col-span-6">
+                                    <div className="flex items-center justify-between text-[11px] mb-1">
+                                      <span className="text-slate-500">Progress Item</span>
+                                      <span className="font-mono font-bold text-slate-800 tabular-nums">
+                                        {currentProgress}%
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        type="range"
+                                        min="0"
+                                        max="100"
+                                        value={currentProgress}
+                                        disabled={isBusy}
+                                        onChange={(e) =>
+                                          setRabProgressDrafts((prev) => ({
+                                            ...prev,
+                                            [item.id]: parseInt(e.target.value, 10) || 0,
+                                          }))
+                                        }
+                                        onMouseUp={(e) => {
+                                          const val = parseInt(
+                                            (e.target as HTMLInputElement).value,
+                                            10
+                                          );
+                                          setRabProgressDrafts((prev) => {
+                                            const copy = { ...prev };
+                                            delete copy[item.id];
+                                            return copy;
+                                          });
+                                          handleUpdateRabTimeline(item, { progress: val });
+                                        }}
+                                        onTouchEnd={(e) => {
+                                          const val = parseInt(
+                                            (e.target as HTMLInputElement).value,
+                                            10
+                                          );
+                                          setRabProgressDrafts((prev) => {
+                                            const copy = { ...prev };
+                                            delete copy[item.id];
+                                            return copy;
+                                          });
+                                          handleUpdateRabTimeline(item, { progress: val });
+                                        }}
+                                        className="flex-1 accent-blue-700"
+                                      />
+                                      <div className="flex items-center gap-1">
+                                        {[0, 50, 100].map((preset) => (
+                                          <button
+                                            key={preset}
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() => {
+                                              setRabProgressDrafts((prev) => {
+                                                const copy = { ...prev };
+                                                delete copy[item.id];
+                                                return copy;
+                                              });
+                                              handleUpdateRabTimeline(item, { progress: preset });
+                                            }}
+                                            className={`rounded border px-1.5 py-0.5 text-[10px] font-mono font-medium cursor-pointer ${
+                                              currentProgress === preset
+                                                ? 'border-blue-700 bg-blue-50 text-blue-700'
+                                                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                                            }`}
+                                          >
+                                            {preset}%
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Tahapan Tambahan Opsional (jika pernah dibuat atau ingin menambah milestone non-RAB) */}
+                    {(selectedTimelineData.milestones.length > 0 || showMilestoneForm) && (
+                      <div className="space-y-3 pt-2">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-sm font-semibold text-slate-800">
+                            Catatan Tahapan Tambahan
+                          </h4>
+                          <button
+                            type="button"
+                            onClick={openNewMilestone}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            <span>Tambah Tahapan</span>
+                          </button>
+                        </div>
+
+                        {showMilestoneForm && (
+                          <form
+                            onSubmit={handleSaveMilestone}
+                            className="rounded-xl border border-blue-200 bg-white p-5 space-y-4"
+                          >
+                            <h4 className="text-sm font-semibold text-slate-900">
+                              {editingMilestone
+                                ? 'Edit Tahapan Timeline'
+                                : 'Tambah Tahapan Timeline Baru'}
+                            </h4>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div className="sm:col-span-2">
+                                <label className="block text-xs font-medium text-slate-700 mb-1">
+                                  Nama Tahapan Pekerjaan
+                                </label>
+                                <input
+                                  type="text"
+                                  required
+                                  value={milestoneForm.title}
+                                  onChange={(e) =>
+                                    setMilestoneForm({ ...milestoneForm, title: e.target.value })
+                                  }
+                                  placeholder="Contoh: Tahap 1 — Pekerjaan Pondasi & Sloof"
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-medium text-slate-700 mb-1">
+                                  Tanggal Mulai Tahap
+                                </label>
+                                <input
+                                  type="date"
+                                  value={milestoneForm.start_date}
+                                  onChange={(e) =>
+                                    setMilestoneForm({
+                                      ...milestoneForm,
+                                      start_date: e.target.value,
+                                    })
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-medium text-slate-700 mb-1">
+                                  Target Selesai
+                                </label>
+                                <input
+                                  type="date"
+                                  value={milestoneForm.target_date}
+                                  onChange={(e) =>
+                                    setMilestoneForm({
+                                      ...milestoneForm,
+                                      target_date: e.target.value,
+                                    })
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-medium text-slate-700 mb-1">
+                                  Status Tahapan
+                                </label>
+                                <select
+                                  value={milestoneForm.status}
+                                  onChange={(e) =>
+                                    setMilestoneForm({
+                                      ...milestoneForm,
+                                      status: e.target.value as ProjectMilestoneStatus,
+                                    })
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                                >
+                                  {Object.values(ProjectMilestoneStatus).map((st) => (
+                                    <option key={st} value={st}>
+                                      {st}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-xs font-medium text-slate-700 mb-1">
+                                  Catatan (Opsional)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={milestoneForm.notes}
+                                  onChange={(e) =>
+                                    setMilestoneForm({ ...milestoneForm, notes: e.target.value })
+                                  }
+                                  placeholder="Keterangan progres lapangan"
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setShowMilestoneForm(false)}
+                                className="rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                              >
+                                Batal
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={savingMilestone}
+                                className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
+                              >
+                                {savingMilestone ? 'Menyimpan...' : 'Simpan Tahapan'}
+                              </button>
+                            </div>
+                          </form>
+                        )}
+
+                        {selectedTimelineData.milestones.length > 0 && (
+                          <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100 overflow-hidden">
+                            {selectedTimelineData.milestones.map((m, idx) => (
+                              <div
+                                key={m.id}
+                                className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/60"
+                              >
+                                <div className="flex items-start gap-3">
+                                  <div
+                                    className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                                      m.status === ProjectMilestoneStatus.SELESAI
+                                        ? 'bg-emerald-100 text-emerald-700'
+                                        : m.status === ProjectMilestoneStatus.BERJALAN
+                                          ? 'bg-blue-100 text-blue-700'
+                                          : 'bg-slate-100 text-slate-600'
+                                    }`}
+                                  >
+                                    {idx + 1}
+                                  </div>
+                                  <div>
+                                    <p
+                                      className={`text-sm font-semibold ${
+                                        m.status === ProjectMilestoneStatus.SELESAI
+                                          ? 'text-slate-500 line-through'
+                                          : 'text-slate-900'
+                                      }`}
+                                    >
+                                      {m.title}
+                                    </p>
+                                    <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                                      Jadwal: {formatDateID(m.start_date)} –{' '}
+                                      {formatDateID(m.target_date)}
+                                    </p>
+                                    {m.notes && (
+                                      <p className="text-xs text-slate-600 mt-1">{m.notes}</p>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2 self-end sm:self-center">
+                                  <select
+                                    value={m.status}
+                                    onChange={(e) =>
+                                      handleChangeMilestoneStatus(
+                                        m,
+                                        e.target.value as ProjectMilestoneStatus
+                                      )
+                                    }
+                                    aria-label={`Status ${m.title}`}
+                                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer focus:outline-none ${
+                                      m.status === ProjectMilestoneStatus.SELESAI
+                                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                        : m.status === ProjectMilestoneStatus.BERJALAN
+                                          ? 'border-blue-200 bg-blue-50 text-blue-700'
+                                          : 'border-slate-200 bg-white text-slate-600'
+                                    }`}
+                                  >
+                                    {Object.values(ProjectMilestoneStatus).map((st) => (
+                                      <option key={st} value={st}>
+                                        {st}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditMilestone(m)}
+                                    aria-label={`Edit ${m.title}`}
+                                    className="p-1.5 text-slate-500 hover:text-slate-900 cursor-pointer"
+                                  >
+                                    <Edit3 className="h-4 w-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteMilestone(m)}
+                                    aria-label={`Hapus ${m.title}`}
+                                    className="p-1.5 text-slate-400 hover:text-red-700 cursor-pointer"
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                </div>
+              )}
+
               {/* SUB-TAB 1: ITEM & RAB */}
               {activeTab === 'rab' && (
                 <div className="space-y-4">
@@ -788,7 +2064,7 @@ export function ProjectsModule({
                         Rencana Anggaran Biaya (RAB)
                       </h3>
                       <p className="text-xs text-slate-500">
-                        Daftar item pekerjaan proyek dan estimasi biaya per item.
+                        Daftar item pekerjaan proyek dan estimasi biaya per item (otomatis terhubung ke Timeline &amp; Progress).
                       </p>
                     </div>
                     <button
@@ -809,7 +2085,7 @@ export function ProjectsModule({
                       <h4 className="text-sm font-semibold text-slate-900">
                         {editingRab ? 'Edit Item RAB' : 'Tambah Item Pekerjaan RAB'}
                       </h4>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
                         <div>
                           <label className="block text-xs font-medium text-slate-700 mb-1">
                             Kategori Pekerjaan
@@ -879,6 +2155,46 @@ export function ProjectsModule({
                             className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-700 focus:outline-none"
                           />
                         </div>
+                        <div className="grid grid-cols-2 gap-2 lg:col-span-3">
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 mb-1">
+                              Tanggal Mulai (Timeline)
+                            </label>
+                            <input
+                              type="date"
+                              value={rabForm.start_date}
+                              onChange={(e) =>
+                                setRabForm({ ...rabForm, start_date: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-blue-700 focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 mb-1">
+                              Target Selesai (Timeline)
+                            </label>
+                            <input
+                              type="date"
+                              value={rabForm.target_date}
+                              onChange={(e) =>
+                                setRabForm({ ...rabForm, target_date: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-blue-700 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div className="lg:col-span-3">
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Catatan Item (Opsional)
+                          </label>
+                          <input
+                            type="text"
+                            value={rabForm.notes}
+                            onChange={(e) => setRabForm({ ...rabForm, notes: e.target.value })}
+                            placeholder="Spesifikasi material / keterangan pekerjaan"
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                          />
+                        </div>
                       </div>
                       <div className="flex items-center justify-end gap-2">
                         <button
@@ -911,6 +2227,7 @@ export function ProjectsModule({
                             <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                               <th className="py-3 px-4">Kategori</th>
                               <th className="py-3 px-4">Item Pekerjaan</th>
+                              <th className="py-3 px-4">Jadwal &amp; Progress</th>
                               <th className="py-3 px-4 text-right">Volume</th>
                               <th className="py-3 px-4 text-right">Harga Satuan</th>
                               <th className="py-3 px-4 text-right">Subtotal RAB</th>
@@ -918,47 +2235,78 @@ export function ProjectsModule({
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100 text-sm">
-                            {rabItems.map((item) => (
-                              <tr key={item.id} className="hover:bg-slate-50/70">
-                                <td className="py-3 px-4 text-xs font-medium text-slate-600">
-                                  {item.category}
-                                </td>
-                                <td className="py-3 px-4 font-medium text-slate-900">
-                                  {item.item_name}
-                                </td>
-                                <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
-                                  {formatNumber(item.volume)} {item.unit}
-                                </td>
-                                <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
-                                  {formatRupiah(item.unit_price)}
-                                </td>
-                                <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
-                                  {formatRupiah(item.total_price)}
-                                </td>
-                                <td className="py-3 px-4 text-right whitespace-nowrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditRab(item)}
-                                    className="p-1.5 text-slate-500 hover:text-slate-900 cursor-pointer"
-                                    aria-label={`Edit ${item.item_name}`}
-                                  >
-                                    <Edit3 className="h-4 w-4" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteRab(item.id)}
-                                    className="p-1.5 text-slate-400 hover:text-red-700 cursor-pointer"
-                                    aria-label={`Hapus ${item.item_name}`}
-                                  >
-                                    <Trash2 className="h-4 w-4" />
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
+                            {rabItems.map((item) => {
+                              const { cleanNotes, meta } = parseRabTimelineMeta(item.notes);
+                              return (
+                                <tr key={item.id} className="hover:bg-slate-50/70">
+                                  <td className="py-3 px-4 text-xs font-medium text-slate-600">
+                                    {item.category}
+                                  </td>
+                                  <td className="py-3 px-4">
+                                    <p className="font-medium text-slate-900">{item.item_name}</p>
+                                    {cleanNotes && (
+                                      <p className="text-xs text-slate-500 mt-0.5">{cleanNotes}</p>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-4 text-xs">
+                                    <button
+                                      type="button"
+                                      onClick={() => setActiveTab('timeline')}
+                                      className="text-left hover:underline cursor-pointer"
+                                    >
+                                      <span
+                                        className={`font-semibold tabular-nums ${
+                                          meta.status === ProjectMilestoneStatus.SELESAI
+                                            ? 'text-emerald-700'
+                                            : meta.status === ProjectMilestoneStatus.BERJALAN
+                                              ? 'text-blue-700'
+                                              : 'text-slate-600'
+                                        }`}
+                                      >
+                                        {meta.status} ({meta.progress}%)
+                                      </span>
+                                      {(meta.start_date || meta.target_date) && (
+                                        <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                                          {formatDateID(meta.start_date)} –{' '}
+                                          {formatDateID(meta.target_date)}
+                                        </p>
+                                      )}
+                                    </button>
+                                  </td>
+                                  <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
+                                    {formatNumber(item.volume)} {item.unit}
+                                  </td>
+                                  <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
+                                    {formatRupiah(item.unit_price)}
+                                  </td>
+                                  <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
+                                    {formatRupiah(item.total_price)}
+                                  </td>
+                                  <td className="py-3 px-4 text-right whitespace-nowrap">
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditRab(item)}
+                                      className="p-1.5 text-slate-500 hover:text-slate-900 cursor-pointer"
+                                      aria-label={`Edit ${item.item_name}`}
+                                    >
+                                      <Edit3 className="h-4 w-4" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteRab(item.id)}
+                                      className="p-1.5 text-slate-400 hover:text-red-700 cursor-pointer"
+                                      aria-label={`Hapus ${item.item_name}`}
+                                    >
+                                      <Trash2 className="h-4 w-4" />
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                           <tfoot>
                             <tr className="border-t border-slate-200 bg-slate-50 font-semibold text-sm">
-                              <td colSpan={4} className="py-3 px-4 text-right text-slate-700">
+                              <td colSpan={5} className="py-3 px-4 text-right text-slate-700">
                                 Total RAB Proyek
                               </td>
                               <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">
@@ -1231,7 +2579,239 @@ export function ProjectsModule({
                 </div>
               )}
 
-              {/* SUB-TAB 3: REALISASI & LABA RUGI */}
+              {/* SUB-TAB 3: PENGGUNAAN BAHAN (AMBIL DARI STOK GUDANG) */}
+              {activeTab === 'usage' && (
+                <div className="space-y-6">
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                    <form
+                      onSubmit={handleSubmitProjectUsage}
+                      className="lg:col-span-2 rounded-xl border border-slate-200 bg-white p-5 space-y-4"
+                    >
+                      <div>
+                        <h3 className="text-base font-semibold text-slate-900">
+                          Ambil Bahan dari Stok Gudang
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Penggunaan bahan hanya dapat mengambil stok yang tersedia di Gudang dan
+                          otomatis memotong stok serta masuk ke realisasi biaya proyek ini.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Pilih Material dari Stok Gudang
+                          </label>
+                          <select
+                            required
+                            value={usageStockId}
+                            onChange={(e) => setUsageStockId(e.target.value)}
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                          >
+                            <option value="">-- Pilih Material Gudang --</option>
+                            {warehouseStock.map((s) => (
+                              <option key={s.id} value={s.id} disabled={Number(s.quantity) <= 0}>
+                                {s.item_name} — Tersedia: {formatNumber(s.quantity)} {s.unit} (
+                                {formatRupiah(s.unit_price)}/{s.unit})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Jumlah Diambil {selectedUsageStock ? `(${selectedUsageStock.unit})` : ''}
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            required
+                            value={usageQty}
+                            onChange={(e) => setUsageQty(e.target.value)}
+                            placeholder="0"
+                            className={`w-full rounded-lg border px-3 py-2 text-sm font-mono focus:outline-none ${
+                              usageExceedsStock
+                                ? 'border-red-500 bg-red-50 text-red-900 focus:border-red-600'
+                                : 'border-slate-300 focus:border-blue-700'
+                            }`}
+                          />
+                          {usageExceedsStock && selectedUsageStock && (
+                            <p className="mt-1 text-xs font-medium text-red-600">
+                              Melebihi stok gudang ({formatNumber(selectedUsageStock.quantity)}{' '}
+                              {selectedUsageStock.unit}).
+                            </p>
+                          )}
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Tanggal Pengambilan
+                          </label>
+                          <input
+                            type="date"
+                            required
+                            value={usageDate}
+                            onChange={(e) => setUsageDate(e.target.value)}
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Diambil Oleh / Mandor
+                          </label>
+                          <input
+                            type="text"
+                            value={usageTakenBy}
+                            onChange={(e) => setUsageTakenBy(e.target.value)}
+                            placeholder="Contoh: Pak Budi"
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Keperluan / Catatan
+                          </label>
+                          <input
+                            type="text"
+                            value={usageNotes}
+                            onChange={(e) => setUsageNotes(e.target.value)}
+                            placeholder="Pekerjaan kolom lantai 1"
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
+                        <div>
+                          <p className="text-xs text-slate-500">Nilai Biaya ke Proyek</p>
+                          <p className="text-lg font-bold font-mono tabular-nums text-slate-900">
+                            {formatRupiah(usageEstimatedCost)}
+                          </p>
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={savingUsage || usageExceedsStock || warehouseStock.length === 0}
+                          className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors cursor-pointer"
+                        >
+                          <ClipboardCheck className="h-4 w-4" />
+                          <span>{savingUsage ? 'Memproses...' : 'Ambil & Catat Bahan'}</span>
+                        </button>
+                      </div>
+                    </form>
+
+                    <div className="rounded-xl border border-slate-200 bg-white p-5 h-fit space-y-3">
+                      <h4 className="text-sm font-semibold text-slate-900">Info Stok Gudang</h4>
+                      {!selectedUsageStock ? (
+                        <p className="text-xs text-slate-500 leading-relaxed">
+                          Pilih material di sebelah kiri untuk melihat sisa stok gudang dan estimasi
+                          biaya yang dibebankan ke proyek ini.
+                        </p>
+                      ) : (
+                        <div className="space-y-2.5 text-sm">
+                          <div>
+                            <p className="text-xs text-slate-500">Material</p>
+                            <p className="font-semibold text-slate-900">
+                              {selectedUsageStock.item_name}
+                            </p>
+                          </div>
+                          <div className="flex justify-between py-2 border-y border-slate-100">
+                            <span className="text-xs text-slate-500">Stok Tersedia</span>
+                            <span className="font-mono font-bold tabular-nums text-slate-900">
+                              {formatNumber(selectedUsageStock.quantity)} {selectedUsageStock.unit}
+                            </span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-xs text-slate-500">Harga Satuan</span>
+                            <span className="font-mono tabular-nums text-slate-800">
+                              {formatRupiah(selectedUsageStock.unit_price)}
+                            </span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-xs text-slate-500">Sisa Setelah Diambil</span>
+                            <span className="font-mono font-semibold tabular-nums text-blue-700">
+                              {formatNumber(
+                                Math.max(
+                                  0,
+                                  Number(selectedUsageStock.quantity) -
+                                    (Number.isNaN(usageQtyNum) ? 0 : usageQtyNum)
+                                )
+                              )}{' '}
+                              {selectedUsageStock.unit}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Tabel Riwayat Penggunaan Bahan Proyek Ini */}
+                  <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                    <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+                      <div>
+                        <h4 className="text-sm font-semibold text-slate-900">
+                          Daftar Bahan Terpakai di Proyek Ini
+                        </h4>
+                        <p className="text-xs text-slate-500">
+                          Seluruh pengambilan material dari Gudang untuk {selectedProject.name}.
+                        </p>
+                      </div>
+                      <span className="text-sm font-bold font-mono tabular-nums text-slate-900">
+                        Total: {formatRupiah(totalMaterialCost)}
+                      </span>
+                    </div>
+                    {projectMaterialUsages.length === 0 ? (
+                      <div className="p-8 text-center text-xs text-slate-500">
+                        Belum ada pengambilan bahan dari gudang untuk proyek ini.
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
+                              <th className="py-3 px-4">Tanggal</th>
+                              <th className="py-3 px-4">Material</th>
+                              <th className="py-3 px-4">Pengambil &amp; Catatan</th>
+                              <th className="py-3 px-4 text-right">Jumlah</th>
+                              <th className="py-3 px-4 text-right">Harga Satuan</th>
+                              <th className="py-3 px-4 text-right">Total Biaya</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 text-sm">
+                            {projectMaterialUsages.map((u) => (
+                              <tr key={u.id}>
+                                <td className="py-3 px-4 text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                                  {formatDateID(u.usage_date)}
+                                </td>
+                                <td className="py-3 px-4 font-medium text-slate-900">
+                                  {u.item_name}
+                                </td>
+                                <td className="py-3 px-4 text-xs text-slate-600">
+                                  <p className="font-medium text-slate-700">{u.taken_by || '—'}</p>
+                                  {u.notes && <p className="text-slate-500">{u.notes}</p>}
+                                </td>
+                                <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
+                                  {formatNumber(u.quantity)} {u.unit}
+                                </td>
+                                <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
+                                  {formatRupiah(u.unit_price)}
+                                </td>
+                                <td className="py-3 px-4 text-right font-mono tabular-nums font-medium text-slate-900">
+                                  {formatRupiah(u.total_cost)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* SUB-TAB 4: REALISASI & LABA RUGI */}
               {activeTab === 'profit' && (
                 <div className="space-y-6">
                   <div className="rounded-xl border border-slate-200 bg-white p-6">
@@ -1305,7 +2885,7 @@ export function ProjectsModule({
                         Rincian Realisasi Penggunaan Bahan
                       </h4>
                       <p className="text-xs text-slate-500">
-                        Data ditarik otomatis dari modul Penggunaan Bahan khusus proyek ini.
+                        Data ditarik otomatis dari tab Penggunaan Bahan pada proyek ini.
                       </p>
                     </div>
                     {projectMaterialUsages.length === 0 ? (
@@ -1372,6 +2952,12 @@ export function ProjectsModule({
               </h3>
             </div>
             <form onSubmit={handleSaveProject} className="p-6 space-y-4 overflow-y-auto">
+              {projectModalError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
+                  <strong className="font-semibold">Error: </strong>
+                  {projectModalError}
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -1610,6 +3196,172 @@ export function ProjectsModule({
                   className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
                 >
                   {savingPaymentTx ? 'Menyimpan...' : 'Simpan Pembayaran'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL JADWAL & PROGRESS PROYEK */}
+      {showScheduleModal && selectedProject && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Jadwal &amp; Progress Proyek
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">{selectedProject.name}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowScheduleModal(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                aria-label="Tutup modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveTimelineProgress} className="p-6 space-y-4">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Tanggal Mulai
+                  </label>
+                  <input
+                    type="date"
+                    value={timelineForm.start_date}
+                    onChange={(e) =>
+                      setTimelineForm({ ...timelineForm, start_date: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs focus:border-blue-700 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Deadline Proyek
+                  </label>
+                  <input
+                    type="date"
+                    value={timelineForm.deadline}
+                    onChange={(e) =>
+                      setTimelineForm({ ...timelineForm, deadline: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs focus:border-blue-700 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Status Timeline
+                </label>
+                <select
+                  value={timelineForm.status}
+                  onChange={(e) =>
+                    setTimelineForm({
+                      ...timelineForm,
+                      status: e.target.value as ProjectStatus,
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                >
+                  {Object.values(ProjectStatus).map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-medium text-slate-700">
+                    Progress Pekerjaan (%)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    value={timelineForm.progress}
+                    onChange={(e) =>
+                      setTimelineForm({ ...timelineForm, progress: e.target.value })
+                    }
+                    className="w-16 rounded-md border border-slate-300 px-2 py-1 text-right text-xs font-mono font-semibold focus:border-blue-700 focus:outline-none"
+                  />
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  value={Math.min(
+                    100,
+                    Math.max(0, parseInt(timelineForm.progress || '0', 10) || 0)
+                  )}
+                  onChange={(e) =>
+                    setTimelineForm({ ...timelineForm, progress: e.target.value })
+                  }
+                  className="w-full accent-blue-700"
+                />
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {[0, 25, 50, 75, 100].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() =>
+                        setTimelineForm({
+                          ...timelineForm,
+                          progress: String(preset),
+                          status:
+                            preset === 100 ? ProjectStatus.SELESAI : timelineForm.status,
+                        })
+                      }
+                      className={`rounded-md border px-2 py-1 text-[11px] font-mono font-medium cursor-pointer ${
+                        Number(timelineForm.progress) === preset
+                          ? 'border-blue-700 bg-blue-50 text-blue-700'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {preset}%
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Catatan Timeline / Jadwal
+                </label>
+                <textarea
+                  rows={3}
+                  value={timelineForm.notes}
+                  onChange={(e) =>
+                    setTimelineForm({ ...timelineForm, notes: e.target.value })
+                  }
+                  placeholder="Contoh: Pekerjaan struktur ditargetkan selesai akhir bulan ini..."
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setShowScheduleModal(false)}
+                  className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingTimeline}
+                  className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
+                >
+                  {savingTimeline ? 'Menyimpan...' : 'Simpan Timeline & Progress'}
                 </button>
               </div>
             </form>

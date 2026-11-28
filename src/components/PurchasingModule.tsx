@@ -13,7 +13,13 @@ import {
   generateInvoiceCode,
   todayISODate,
 } from '../lib/format';
-import { getSupabaseClient } from '../lib/supabase';
+import {
+  createPurchaseRecords,
+  deletePurchaseRecord,
+  deleteSupplierRecord,
+  saveSupplierRecord,
+} from '../lib/db';
+import { extractErrorMessage } from '../lib/supabase';
 import {
   Project,
   Purchase,
@@ -135,8 +141,6 @@ export function PurchasingModule({
 
   const handleSubmitPurchase = async (e: React.FormEvent) => {
     e.preventDefault();
-    const client = getSupabaseClient();
-    if (!client) return;
 
     if (!supplierId) {
       showToast('error', 'Supplier Belum Dipilih', 'Silakan pilih toko/supplier terlebih dahulu.');
@@ -175,12 +179,11 @@ export function PurchasingModule({
 
     setSubmittingPurchase(true);
     try {
-      const { error } = await client.from('purchases').insert(validRows);
-      if (error) throw error;
+      await createPurchaseRecords(validRows);
       showToast(
         'success',
-        'Pembelanjaan Dicatat',
-        `${validRows.length} item belanja (${invoiceNumber}) menunggu verifikasi Admin Gudang.`
+        'Pembelanjaan Dicatat & Masuk Gudang',
+        `${validRows.length} item belanja (${invoiceNumber}) otomatis ditambahkan ke stok Gudang.`
       );
       setInvoiceNumber(generateInvoiceCode());
       setNotes('');
@@ -197,7 +200,7 @@ export function PurchasingModule({
       await onReloadAll();
       setActiveTab('report');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan data pembelanjaan.';
+      const msg = extractErrorMessage(err, 'Gagal menyimpan data pembelanjaan.');
       showToast('error', 'Gagal Menyimpan', msg);
     } finally {
       setSubmittingPurchase(false);
@@ -213,15 +216,12 @@ export function PurchasingModule({
       );
       return;
     }
-    const client = getSupabaseClient();
-    if (!client) return;
     try {
-      const { error } = await client.from('purchases').delete().eq('id', purchase.id);
-      if (error) throw error;
+      await deletePurchaseRecord(purchase.id);
       showToast('success', 'Item Belanja Dihapus', purchase.item_name);
       await onReloadAll();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus item belanja.';
+      const msg = extractErrorMessage(err, 'Gagal menghapus item belanja.');
       showToast('error', 'Gagal Menghapus', msg);
     }
   };
@@ -272,8 +272,6 @@ export function PurchasingModule({
 
   const handleSaveSupplier = async (e: React.FormEvent) => {
     e.preventDefault();
-    const client = getSupabaseClient();
-    if (!client) return;
 
     setSavingSupplier(true);
     try {
@@ -285,27 +283,19 @@ export function PurchasingModule({
         category: supplierForm.category.trim() || 'Material Bangunan',
       };
 
-      if (editingSupplier) {
-        const { error } = await client
-          .from('suppliers')
-          .update(payload)
-          .eq('id', editingSupplier.id);
-        if (error) throw error;
-        showToast('success', 'Supplier Diperbarui', payload.name);
-      } else {
-        const { data, error } = await client
-          .from('suppliers')
-          .insert(payload)
-          .select()
-          .single();
-        if (error) throw error;
-        if (data?.id) setSupplierId(data.id);
-        showToast('success', 'Supplier Ditambahkan', payload.name);
+      const savedId = await saveSupplierRecord(editingSupplier?.id || null, payload);
+      if (!editingSupplier && savedId) {
+        setSupplierId(savedId);
       }
+      showToast(
+        'success',
+        editingSupplier ? 'Supplier Diperbarui' : 'Supplier Ditambahkan',
+        payload.name
+      );
       setShowSupplierModal(false);
       await onReloadAll();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan supplier.';
+      const msg = extractErrorMessage(err, 'Gagal menyimpan supplier.');
       showToast('error', 'Gagal Menyimpan', msg);
     } finally {
       setSavingSupplier(false);
@@ -313,18 +303,15 @@ export function PurchasingModule({
   };
 
   const handleDeleteSupplier = async (s: Supplier) => {
-    const client = getSupabaseClient();
-    if (!client) return;
     try {
-      const { error } = await client.from('suppliers').delete().eq('id', s.id);
-      if (error) throw error;
+      await deleteSupplierRecord(s.id);
       showToast('success', 'Supplier Dihapus', s.name);
       await onReloadAll();
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Supplier tidak bisa dihapus karena sudah memiliki riwayat belanja.';
+      const msg = extractErrorMessage(
+        err,
+        'Supplier tidak bisa dihapus karena sudah memiliki riwayat belanja.'
+      );
       showToast('error', 'Gagal Menghapus Supplier', msg);
     }
   };
@@ -335,7 +322,7 @@ export function PurchasingModule({
         <div>
           <h2 className="text-xl font-bold text-slate-900">Belanja Bahan Project (Purchasing)</h2>
           <p className="text-sm text-slate-500 mt-0.5">
-            Catat pembelanjaan bahan ke supplier, pantau status gudang, dan kelola master supplier.
+            Setiap penginputan pembelanjaan bahan akan langsung menambah stok di Gudang secara otomatis.
           </p>
         </div>
         <button
