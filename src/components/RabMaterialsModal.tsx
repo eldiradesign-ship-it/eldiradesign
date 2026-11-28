@@ -2,7 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Boxes, ExternalLink, Plus, Trash2, X } from 'lucide-react';
 import { saveProductionMaterialRecord } from '../lib/db';
 import { formatNumber, formatRupiah } from '../lib/format';
-import { computeRabMaterialsTotal, parseRabTimelineMeta } from '../lib/timeline';
+import {
+  computeRabMaterialsTotal,
+  computeRabServiceTotal,
+  parseRabTimelineMeta,
+} from '../lib/timeline';
 import { extractErrorMessage } from '../lib/supabase';
 import {
   ProductionMaterial,
@@ -19,11 +23,16 @@ interface RabMaterialsModalProps {
   onSaveMaterials: (
     rabItem: ProjectRabItem,
     materials: RabProductionMaterial[],
+    serviceUnitPrice: number,
+    serviceUnit: string,
+    serviceVolume: number | undefined,
     syncUnitPrice?: number
   ) => Promise<void>;
   onReloadAll: () => Promise<void>;
   onOpenMaterialsPage: () => void;
 }
+
+const SERVICE_UNIT_PRESETS = ['m2', "m'", 'unit'] as const;
 
 export function RabMaterialsModal({
   rabItem,
@@ -36,6 +45,9 @@ export function RabMaterialsModal({
 }: RabMaterialsModalProps) {
   const { showToast } = useToast();
   const [materials, setMaterials] = useState<RabProductionMaterial[]>([]);
+  const [serviceUnitPriceInput, setServiceUnitPriceInput] = useState('0');
+  const [serviceUnitInput, setServiceUnitInput] = useState('');
+  const [serviceVolumeInput, setServiceVolumeInput] = useState('');
   const [saving, setSaving] = useState(false);
 
   // Quick Add Row State
@@ -50,6 +62,15 @@ export function RabMaterialsModal({
     if (!rabItem) return;
     const { meta } = parseRabTimelineMeta(rabItem.notes);
     setMaterials(meta.materials || []);
+    setServiceUnitPriceInput(
+      meta.service_unit_price > 0 ? String(meta.service_unit_price) : ''
+    );
+    setServiceUnitInput(meta.service_unit || rabItem.unit || 'unit');
+    setServiceVolumeInput(
+      meta.service_volume !== undefined && meta.service_volume > 0
+        ? String(meta.service_volume)
+        : ''
+    );
     setSelectedDbId('');
     setCustomName('');
     setCustomUnit('pcs');
@@ -62,7 +83,27 @@ export function RabMaterialsModal({
   if (!rabItem) return null;
 
   const volumeNum = Math.max(0.01, Number(rabItem.volume || 1));
-  const unitPriceFromMaterials = Math.round(totalMaterialsCost / volumeNum);
+  const serviceUnitPriceNum = Math.max(0, parseFloat(serviceUnitPriceInput || '0') || 0);
+  const effectiveServiceUnit = serviceUnitInput.trim() || rabItem.unit || 'unit';
+  const parsedCustomServiceVol = parseFloat(serviceVolumeInput || '0');
+  const effectiveServiceVol =
+    !Number.isNaN(parsedCustomServiceVol) && parsedCustomServiceVol > 0
+      ? parsedCustomServiceVol
+      : Number(rabItem.volume || 0);
+  const serviceVolumeToSave =
+    !Number.isNaN(parsedCustomServiceVol) &&
+    parsedCustomServiceVol > 0 &&
+    parsedCustomServiceVol !== Number(rabItem.volume || 0)
+      ? parsedCustomServiceVol
+      : undefined;
+  const totalServiceCost = computeRabServiceTotal(
+    Number(rabItem.volume || 0),
+    serviceUnitPriceNum,
+    serviceVolumeToSave
+  );
+  const totalModalAcuan = totalMaterialsCost + totalServiceCost;
+  const unitPriceFromModalAcuan = Math.round(totalModalAcuan / volumeNum);
+  const estimatedItemProfit = Number(rabItem.total_price || 0) - totalModalAcuan;
 
   const handleSelectDbMaterial = (matId: string) => {
     setSelectedDbId(matId);
@@ -154,10 +195,15 @@ export function RabMaterialsModal({
   const handleSave = async (applyToUnitPrice: boolean) => {
     setSaving(true);
     try {
+      const normalizedUnit =
+        effectiveServiceUnit === (rabItem.unit || 'unit') ? '' : effectiveServiceUnit;
       await onSaveMaterials(
         rabItem,
         materials,
-        applyToUnitPrice ? unitPriceFromMaterials : undefined
+        serviceUnitPriceNum,
+        normalizedUnit,
+        serviceVolumeToSave,
+        applyToUnitPrice ? unitPriceFromModalAcuan : undefined
       );
       onClose();
     } finally {
@@ -178,7 +224,7 @@ export function RabMaterialsModal({
             <div className="flex items-center gap-2">
               <Boxes className="h-4 w-4 text-blue-700" />
               <h3 className="text-base font-semibold text-slate-900">
-                Bahan-Bahan Produksi Item RAB
+                Acuan Bahan Produksi &amp; Biaya Jasa Unit
               </h3>
             </div>
             <p className="text-xs text-slate-500 mt-1">
@@ -200,6 +246,109 @@ export function RabMaterialsModal({
         </div>
 
         <div className="p-6 space-y-5 overflow-y-auto flex-1">
+          <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-950">
+            Rincian bahan &amp; biaya jasa di RAB ini berfungsi sebagai <strong>acuan estimasi</strong> untuk membaca proyeksi laba rugi, dan <strong>tidak menjadi patokan harga beli</strong> saat belanja bahan.
+          </div>
+
+          {/* Biaya Jasa per Satuan Unit (m2 / m' / unit) */}
+          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-slate-800">
+                  Biaya Jasa Pengerjaan (Acuan)
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  Pengalian biaya jasa mengikuti satuan hitung yang dipilih (m2, m&apos;, unit, atau satuan item RAB).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {SERVICE_UNIT_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setServiceUnitInput(preset)}
+                    className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      effectiveServiceUnit === preset
+                        ? 'border-blue-700 bg-blue-50 text-blue-800'
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+                {rabItem.unit &&
+                  !SERVICE_UNIT_PRESETS.includes(
+                    rabItem.unit as (typeof SERVICE_UNIT_PRESETS)[number]
+                  ) && (
+                    <button
+                      type="button"
+                      onClick={() => setServiceUnitInput(rabItem.unit)}
+                      className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                        effectiveServiceUnit === rabItem.unit
+                          ? 'border-blue-700 bg-blue-50 text-blue-800'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {rabItem.unit}
+                    </button>
+                  )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Satuan Jasa
+                </label>
+                <input
+                  type="text"
+                  value={serviceUnitInput}
+                  onChange={(e) => setServiceUnitInput(e.target.value)}
+                  placeholder="m2 / m' / unit"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Qty Pengali ({effectiveServiceUnit})
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={serviceVolumeInput}
+                  onChange={(e) => setServiceVolumeInput(e.target.value)}
+                  placeholder={String(rabItem.volume)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Biaya Jasa / {effectiveServiceUnit} (Rp)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  value={serviceUnitPriceInput}
+                  onChange={(e) => setServiceUnitPriceInput(e.target.value)}
+                  placeholder="0"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-3 text-left sm:text-right">
+                <p className="text-[11px] text-slate-500 tabular-nums">
+                  {formatNumber(effectiveServiceVol)} {effectiveServiceUnit} ×{' '}
+                  {formatRupiah(serviceUnitPriceNum)}
+                </p>
+                <p className="text-base font-bold font-mono tabular-nums text-slate-900">
+                  {formatRupiah(totalServiceCost)}
+                </p>
+              </div>
+            </div>
+          </div>
           {/* Quick Add Material Bar */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -404,14 +553,30 @@ export function RabMaterialsModal({
         </div>
 
         {/* Footer */}
-        <div className="border-t border-slate-200 bg-slate-50 px-6 py-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs text-slate-600 tabular-nums">
-            Total Bahan: <strong className="text-slate-900 font-mono">{formatRupiah(totalMaterialsCost)}</strong>
-            {rabItem.volume > 0 && (
-              <span className="ml-2 text-slate-500">
-                (≈ {formatRupiah(unitPriceFromMaterials)} / {rabItem.unit})
-              </span>
-            )}
+        <div className="border-t border-slate-200 bg-slate-50 px-6 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="text-xs text-slate-600 tabular-nums space-y-0.5">
+            <div>
+              Bahan: <strong className="text-slate-900 font-mono">{formatRupiah(totalMaterialsCost)}</strong>
+              <span className="mx-1.5 text-slate-300">+</span>
+              Jasa: <strong className="text-slate-900 font-mono">{formatRupiah(totalServiceCost)}</strong>
+              <span className="mx-1.5 text-slate-300">=</span>
+              Modal Acuan: <strong className="text-slate-900 font-mono">{formatRupiah(totalModalAcuan)}</strong>
+              {rabItem.volume > 0 && (
+                <span className="ml-1.5 text-slate-500">
+                  (≈ {formatRupiah(unitPriceFromModalAcuan)} / {rabItem.unit})
+                </span>
+              )}
+            </div>
+            <div>
+              Proyeksi Laba/Rugi Acuan Item:{' '}
+              <strong
+                className={`font-mono ${
+                  estimatedItemProfit >= 0 ? 'text-emerald-700' : 'text-red-700'
+                }`}
+              >
+                {formatRupiah(estimatedItemProfit)}
+              </strong>
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -421,7 +586,7 @@ export function RabMaterialsModal({
             >
               Batal
             </button>
-            {materials.length > 0 && (
+            {totalModalAcuan > 0 && (
               <button
                 type="button"
                 disabled={saving}
@@ -437,7 +602,7 @@ export function RabMaterialsModal({
               onClick={() => handleSave(false)}
               className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
             >
-              {saving ? 'Menyimpan...' : 'Simpan Bahan Item'}
+              {saving ? 'Menyimpan...' : 'Simpan Acuan Item'}
             </button>
           </div>
         </div>

@@ -47,7 +47,7 @@ interface DraftPurchaseItem {
   unit_price: string;
 }
 
-const MATERIAL_CATEGORIES = [
+const DEFAULT_MATERIAL_CATEGORIES = [
   'Semen & Perekat',
   'Besi & Baja',
   'Pasir, Batu & Bata',
@@ -57,6 +57,21 @@ const MATERIAL_CATEGORIES = [
   'Listrik & Penerangan',
   'Material Umum',
 ];
+
+const CUSTOM_CATEGORIES_STORAGE_KEY = 'konstruktrack_custom_purchase_categories_v1';
+
+function loadSavedCustomCategories(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_CATEGORIES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((c): c is string => typeof c === 'string' && c.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
 
 export function PurchasingModule({
   suppliers,
@@ -85,6 +100,47 @@ export function PurchasingModule({
     },
   ]);
   const [submittingPurchase, setSubmittingPurchase] = useState(false);
+
+  // Custom Categories State
+  const [customCategories, setCustomCategories] = useState<string[]>(() =>
+    loadSavedCustomCategories()
+  );
+  const [showAddCategoryBar, setShowAddCategoryBar] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [addingCategoryForRowKey, setAddingCategoryForRowKey] = useState<string | null>(null);
+  const [rowNewCategoryName, setRowNewCategoryName] = useState('');
+
+  const allCategories = useMemo(() => {
+    const set = new Set<string>(DEFAULT_MATERIAL_CATEGORIES);
+    for (const c of customCategories) {
+      if (c.trim()) set.add(c.trim());
+    }
+    for (const p of purchases) {
+      if (p.category && p.category.trim()) set.add(p.category.trim());
+    }
+    return Array.from(set);
+  }, [customCategories, purchases]);
+
+  const saveCustomCategoryName = (rawName: string): string | null => {
+    const clean = rawName.trim();
+    if (!clean) {
+      showToast('error', 'Nama Kategori Kosong', 'Masukkan nama kategori terlebih dahulu.');
+      return null;
+    }
+    const existing = allCategories.find((c) => c.toLowerCase() === clean.toLowerCase());
+    if (existing) {
+      return existing;
+    }
+    const nextCustom = [...customCategories, clean];
+    setCustomCategories(nextCustom);
+    try {
+      window.localStorage.setItem(CUSTOM_CATEGORIES_STORAGE_KEY, JSON.stringify(nextCustom));
+    } catch {
+      // Ignore storage quota errors
+    }
+    showToast('success', 'Kategori Ditambahkan', `Kategori "${clean}" siap digunakan.`);
+    return clean;
+  };
 
   // Report Filter State
   const [filterStartDate, setFilterStartDate] = useState('');
@@ -441,24 +497,87 @@ export function PurchasingModule({
           </div>
 
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-900">Daftar Barang Dibeli</h3>
-              <button
-                type="button"
-                onClick={addDraftItem}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Tambah Baris Barang</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddCategoryBar((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Tambah Kategori</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={addDraftItem}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Tambah Baris Barang</span>
+                </button>
+              </div>
             </div>
+
+            {showAddCategoryBar && (
+              <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-3 flex flex-col sm:flex-row sm:items-center gap-2">
+                <input
+                  type="text"
+                  value={newCategoryName}
+                  onChange={(e) => setNewCategoryName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const added = saveCustomCategoryName(newCategoryName);
+                      if (added) {
+                        if (draftItems.length > 0) {
+                          updateDraftItem(draftItems[draftItems.length - 1].key, 'category', added);
+                        }
+                        setNewCategoryName('');
+                        setShowAddCategoryBar(false);
+                      }
+                    }
+                  }}
+                  placeholder="Ketik nama kategori baru (misal: Aksesoris HPL / Kaca & Aluminium)"
+                  className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const added = saveCustomCategoryName(newCategoryName);
+                      if (added) {
+                        if (draftItems.length > 0) {
+                          updateDraftItem(draftItems[draftItems.length - 1].key, 'category', added);
+                        }
+                        setNewCategoryName('');
+                        setShowAddCategoryBar(false);
+                      }
+                    }}
+                    className="rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
+                  >
+                    Simpan Kategori
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddCategoryBar(false);
+                      setNewCategoryName('');
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="overflow-x-auto border border-slate-200 rounded-xl">
               <table className="w-full text-left border-collapse min-w-[760px]">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                     <th className="py-2.5 px-3">Nama Barang / Material</th>
-                    <th className="py-2.5 px-3 w-44">Kategori</th>
+                    <th className="py-2.5 px-3 w-48">Kategori</th>
                     <th className="py-2.5 px-3 w-24">Jumlah</th>
                     <th className="py-2.5 px-3 w-24">Satuan</th>
                     <th className="py-2.5 px-3 w-40">Harga Satuan (Rp)</th>
@@ -472,6 +591,7 @@ export function PurchasingModule({
                     const price = parseFloat(item.unit_price || '0');
                     const subtotal =
                       !Number.isNaN(qty) && !Number.isNaN(price) ? qty * price : 0;
+                    const isAddingRowCategory = addingCategoryForRowKey === item.key;
 
                     return (
                       <tr key={item.key}>
@@ -488,19 +608,76 @@ export function PurchasingModule({
                           />
                         </td>
                         <td className="p-2.5">
-                          <select
-                            value={item.category}
-                            onChange={(e) =>
-                              updateDraftItem(item.key, 'category', e.target.value)
-                            }
-                            className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
-                          >
-                            {MATERIAL_CATEGORIES.map((cat) => (
-                              <option key={cat} value={cat}>
-                                {cat}
-                              </option>
-                            ))}
-                          </select>
+                          {isAddingRowCategory ? (
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="text"
+                                autoFocus
+                                value={rowNewCategoryName}
+                                onChange={(e) => setRowNewCategoryName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    const added = saveCustomCategoryName(rowNewCategoryName);
+                                    if (added) {
+                                      updateDraftItem(item.key, 'category', added);
+                                      setAddingCategoryForRowKey(null);
+                                      setRowNewCategoryName('');
+                                    }
+                                  } else if (e.key === 'Escape') {
+                                    setAddingCategoryForRowKey(null);
+                                    setRowNewCategoryName('');
+                                  }
+                                }}
+                                placeholder="Kategori baru..."
+                                className="w-full rounded-lg border border-blue-400 px-2 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const added = saveCustomCategoryName(rowNewCategoryName);
+                                  if (added) {
+                                    updateDraftItem(item.key, 'category', added);
+                                    setAddingCategoryForRowKey(null);
+                                    setRowNewCategoryName('');
+                                  }
+                                }}
+                                className="rounded-md bg-blue-700 px-2 py-1.5 text-[11px] font-medium text-white hover:bg-blue-800 cursor-pointer shrink-0"
+                              >
+                                OK
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAddingCategoryForRowKey(null);
+                                  setRowNewCategoryName('');
+                                }}
+                                className="rounded-md border border-slate-300 px-1.5 py-1.5 text-[11px] text-slate-600 hover:bg-slate-50 cursor-pointer shrink-0"
+                              >
+                                Batal
+                              </button>
+                            </div>
+                          ) : (
+                            <select
+                              value={item.category}
+                              onChange={(e) => {
+                                if (e.target.value === '__add_new__') {
+                                  setAddingCategoryForRowKey(item.key);
+                                  setRowNewCategoryName('');
+                                } else {
+                                  updateDraftItem(item.key, 'category', e.target.value);
+                                }
+                              }}
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                            >
+                              {allCategories.map((cat) => (
+                                <option key={cat} value={cat}>
+                                  {cat}
+                                </option>
+                              ))}
+                              <option value="__add_new__">+ Tambah Kategori Manual...</option>
+                            </select>
+                          )}
                         </td>
                         <td className="p-2.5">
                           <input

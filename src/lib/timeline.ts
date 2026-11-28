@@ -17,6 +17,9 @@ export interface RabTimelineMeta {
   progress: number;
   status: ProjectMilestoneStatus;
   materials?: RabProductionMaterial[];
+  service_unit_price?: number;
+  service_unit?: string;
+  service_volume?: number;
 }
 
 function sanitizeRabMaterials(raw: unknown): RabProductionMaterial[] {
@@ -47,18 +50,74 @@ export function computeRabMaterialsTotal(materials?: RabProductionMaterial[]): n
   );
 }
 
+export function computeRabServiceTotal(
+  volume: number,
+  serviceUnitPrice?: number,
+  serviceVolume?: number
+): number {
+  const overrideVol = Number(serviceVolume || 0);
+  const vol = overrideVol > 0 ? overrideVol : Math.max(0, Number(volume || 0));
+  const rate = Math.max(0, Number(serviceUnitPrice || 0));
+  return Math.round(vol * rate);
+}
+
+export function computeRabItemReferenceBreakdown(item: ProjectRabItem): {
+  materialsTotal: number;
+  serviceUnitPrice: number;
+  serviceUnit: string;
+  serviceVolume: number;
+  serviceTotal: number;
+  totalModalEstimate: number;
+  rabSubtotal: number;
+  estimatedProfit: number;
+} {
+  const { meta } = parseRabTimelineMeta(item.notes);
+  const materialsTotal = computeRabMaterialsTotal(meta.materials);
+  const serviceUnitPrice = Math.max(0, Number(meta.service_unit_price || 0));
+  const serviceUnit = (meta.service_unit && meta.service_unit.trim()) || item.unit || 'unit';
+  const itemVol = Math.max(0, Number(item.volume || 0));
+  const serviceVolume =
+    meta.service_volume !== undefined && meta.service_volume > 0 ? meta.service_volume : itemVol;
+  const serviceTotal = computeRabServiceTotal(itemVol, serviceUnitPrice, meta.service_volume);
+  const totalModalEstimate = materialsTotal + serviceTotal;
+  const rabSubtotal = Number(item.total_price || 0);
+  return {
+    materialsTotal,
+    serviceUnitPrice,
+    serviceUnit,
+    serviceVolume,
+    serviceTotal,
+    totalModalEstimate,
+    rabSubtotal,
+    estimatedProfit: rabSubtotal - totalModalEstimate,
+  };
+}
+
 export function parseRabTimelineMeta(notes: string | null | undefined): {
   cleanNotes: string;
-  meta: RabTimelineMeta & { materials: RabProductionMaterial[] };
+  meta: RabTimelineMeta & {
+    materials: RabProductionMaterial[];
+    service_unit_price: number;
+    service_unit: string;
+    service_volume?: number;
+  };
 } {
   const raw = notes || '';
   const idx = raw.indexOf(RAB_META_MARKER);
-  const defaultMeta: RabTimelineMeta & { materials: RabProductionMaterial[] } = {
+  const defaultMeta: RabTimelineMeta & {
+    materials: RabProductionMaterial[];
+    service_unit_price: number;
+    service_unit: string;
+    service_volume?: number;
+  } = {
     start_date: '',
     target_date: '',
     progress: 0,
     status: ProjectMilestoneStatus.BELUM_MULAI,
     materials: [],
+    service_unit_price: 0,
+    service_unit: '',
+    service_volume: undefined,
   };
 
   if (idx === -1) {
@@ -88,6 +147,17 @@ export function parseRabTimelineMeta(notes: string | null | undefined): {
       status = ProjectMilestoneStatus.BERJALAN;
     }
 
+    const rawServicePrice = Number(parsed.service_unit_price ?? 0);
+    const serviceUnitPrice =
+      Number.isNaN(rawServicePrice) || rawServicePrice < 0 ? 0 : rawServicePrice;
+
+    const serviceUnit =
+      typeof parsed.service_unit === 'string' ? parsed.service_unit.trim() : '';
+
+    const rawServiceVol = Number(parsed.service_volume ?? 0);
+    const serviceVolume =
+      !Number.isNaN(rawServiceVol) && rawServiceVol > 0 ? rawServiceVol : undefined;
+
     return {
       cleanNotes,
       meta: {
@@ -96,6 +166,9 @@ export function parseRabTimelineMeta(notes: string | null | undefined): {
         progress,
         status,
         materials: sanitizeRabMaterials(parsed.materials),
+        service_unit_price: serviceUnitPrice,
+        service_unit: serviceUnit,
+        service_volume: serviceVolume,
       },
     };
   } catch {
@@ -116,13 +189,22 @@ export function serializeRabTimelineMeta(
         ? ProjectMilestoneStatus.BERJALAN
         : meta.status;
   const cleanMaterials = sanitizeRabMaterials(meta.materials);
+  const serviceUnitPrice = Math.max(0, Number(meta.service_unit_price || 0));
+  const serviceUnit = (meta.service_unit || '').trim();
+  const serviceVolume =
+    meta.service_volume !== undefined && Number(meta.service_volume) > 0
+      ? Number(meta.service_volume)
+      : undefined;
 
   const hasCustomMeta =
     Boolean(meta.start_date) ||
     Boolean(meta.target_date) ||
     normalizedProgress > 0 ||
     normalizedStatus !== ProjectMilestoneStatus.BELUM_MULAI ||
-    cleanMaterials.length > 0;
+    cleanMaterials.length > 0 ||
+    serviceUnitPrice > 0 ||
+    Boolean(serviceUnit) ||
+    serviceVolume !== undefined;
 
   if (!hasCustomMeta) {
     return trimmedNotes;
@@ -134,6 +216,9 @@ export function serializeRabTimelineMeta(
     progress: normalizedProgress,
     status: normalizedStatus,
     ...(cleanMaterials.length > 0 ? { materials: cleanMaterials } : {}),
+    ...(serviceUnitPrice > 0 ? { service_unit_price: serviceUnitPrice } : {}),
+    ...(serviceUnit ? { service_unit: serviceUnit } : {}),
+    ...(serviceVolume !== undefined ? { service_volume: serviceVolume } : {}),
   });
 
   return trimmedNotes

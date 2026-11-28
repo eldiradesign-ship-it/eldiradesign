@@ -256,7 +256,6 @@ function AppShell() {
             <DashboardView
               projects={projects}
               warehouseStock={warehouseStock}
-              materialUsage={materialUsage}
               loading={dataLoading}
               onNavigate={setActiveModule}
               onOpenProject={handleOpenProjectFromDashboard}

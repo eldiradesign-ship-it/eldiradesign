@@ -36,7 +36,6 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: 'Dashboard Utama', icon: LayoutDashboard },
   { id: 'projects', label: 'Proyek & RAB', icon: FolderKanban },
-  { id: 'materials', label: 'Bahan Produksi', icon: Boxes },
   { id: 'purchasing', label: 'Belanja Bahan', icon: ShoppingCart },
   { id: 'gudang', label: 'Gudang', icon: Package },
 ];
@@ -58,6 +57,8 @@ export function Layout({
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const currentNav = NAV_ITEMS.find((item) => item.id === activeModule);
+  const currentPageLabel =
+    activeModule === 'materials' ? 'Bahan Produksi' : currentNav?.label || 'Dashboard';
 
   const handleNavClick = (mod: AppModule) => {
     onSelectModule(mod);
@@ -145,6 +146,19 @@ export function Layout({
 
           <button
             type="button"
+            onClick={() => handleNavClick('materials')}
+            className={`w-full flex items-center gap-2 rounded-lg px-3 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+              activeModule === 'materials'
+                ? 'bg-blue-700 text-white'
+                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+            }`}
+          >
+            <Boxes className="h-3.5 w-3.5 shrink-0" />
+            <span>Bahan Produksi</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setMobileOpen(false);
               onOpenConnectionSettings();
@@ -201,7 +215,7 @@ export function Layout({
               <span className="text-slate-400 hidden sm:inline">KonstrukTrack</span>
               <span className="text-slate-300 hidden sm:inline">/</span>
               <h1 className="font-semibold text-slate-900 truncate">
-                {currentNav?.label || 'Dashboard'}
+                {currentPageLabel}
               </h1>
             </div>
           </div>

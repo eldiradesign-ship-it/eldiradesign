@@ -18,7 +18,9 @@ import {
 } from 'lucide-react';
 import { formatDateID, formatNumber, formatRupiah, todayISODate } from '../lib/format';
 import {
+  computeRabItemReferenceBreakdown,
   computeRabMaterialsTotal,
+  computeRabServiceTotal,
   computeWeightedRabProgress,
   getProjectScheduleSummary,
   parseProjectTimelineData,
@@ -142,8 +144,11 @@ export function ProjectsModule({
     category: 'Pekerjaan Struktur',
     item_name: '',
     volume: '1',
-    unit: 'ls',
+    unit: 'm2',
     unit_price: '',
+    service_unit_price: '',
+    service_unit: '',
+    service_volume: '',
     start_date: '',
     target_date: '',
     notes: '',
@@ -605,8 +610,11 @@ export function ProjectsModule({
       category: 'Pekerjaan Struktur',
       item_name: '',
       volume: '1',
-      unit: 'ls',
+      unit: 'm2',
       unit_price: '',
+      service_unit_price: '',
+      service_unit: '',
+      service_volume: '',
       start_date: selectedProject?.start_date || todayISODate(),
       target_date: selectedProject?.deadline || '',
       notes: '',
@@ -629,6 +637,13 @@ export function ProjectsModule({
       volume: String(item.volume),
       unit: item.unit,
       unit_price: String(item.unit_price),
+      service_unit_price:
+        parsed.meta.service_unit_price > 0 ? String(parsed.meta.service_unit_price) : '',
+      service_unit: parsed.meta.service_unit || '',
+      service_volume:
+        parsed.meta.service_volume !== undefined && parsed.meta.service_volume > 0
+          ? String(parsed.meta.service_volume)
+          : '',
       start_date: parsed.meta.start_date,
       target_date: parsed.meta.target_date,
       notes: parsed.cleanNotes,
@@ -692,6 +707,16 @@ export function ProjectsModule({
 
     const vol = parseFloat(rabForm.volume);
     const price = parseFloat(rabForm.unit_price || '0');
+    const servicePrice = Math.max(0, parseFloat(rabForm.service_unit_price || '0') || 0);
+    const cleanUnit = rabForm.unit.trim() || 'unit';
+    const rawServiceUnit = rabForm.service_unit.trim();
+    const cleanServiceUnit = rawServiceUnit && rawServiceUnit !== cleanUnit ? rawServiceUnit : '';
+    const parsedServiceVol = parseFloat(rabForm.service_volume || '0');
+    const cleanServiceVolume =
+      !Number.isNaN(parsedServiceVol) && parsedServiceVol > 0 && parsedServiceVol !== vol
+        ? parsedServiceVol
+        : undefined;
+
     if (Number.isNaN(vol) || vol <= 0) {
       showToast('error', 'Volume Tidak Valid', 'Volume pekerjaan harus lebih dari 0.');
       return;
@@ -707,6 +732,9 @@ export function ProjectsModule({
             progress: 0,
             status: ProjectMilestoneStatus.BELUM_MULAI,
             materials: [],
+            service_unit_price: 0,
+            service_unit: '',
+            service_volume: undefined,
           };
 
       const serializedNotes = serializeRabTimelineMeta(rabForm.notes, {
@@ -714,6 +742,9 @@ export function ProjectsModule({
         start_date: rabForm.start_date,
         target_date: rabForm.target_date,
         materials: rabMaterialsDraft,
+        service_unit_price: servicePrice,
+        service_unit: cleanServiceUnit,
+        service_volume: cleanServiceVolume,
       });
 
       const payload = {
@@ -721,7 +752,7 @@ export function ProjectsModule({
         category: rabForm.category.trim() || 'Umum',
         item_name: rabForm.item_name.trim(),
         volume: vol,
-        unit: rabForm.unit.trim() || 'ls',
+        unit: cleanUnit,
         unit_price: Number.isNaN(price) ? 0 : price,
         notes: serializedNotes,
       };
@@ -745,6 +776,9 @@ export function ProjectsModule({
   const handleSaveRabMaterialsFromModal = async (
     rabItem: ProjectRabItem,
     materials: RabProductionMaterial[],
+    serviceUnitPrice: number,
+    serviceUnit: string,
+    serviceVolume: number | undefined,
     syncUnitPrice?: number
   ) => {
     if (!selectedProject) return;
@@ -752,6 +786,9 @@ export function ProjectsModule({
     const nextNotes = serializeRabTimelineMeta(cleanNotes, {
       ...meta,
       materials,
+      service_unit_price: Math.max(0, serviceUnitPrice),
+      service_unit: serviceUnit.trim(),
+      service_volume: serviceVolume,
     });
     const nextUnitPrice =
       syncUnitPrice !== undefined ? syncUnitPrice : Number(rabItem.unit_price);
@@ -766,16 +803,17 @@ export function ProjectsModule({
         unit_price: nextUnitPrice,
         notes: nextNotes,
       });
+      const shownServiceUnit = serviceUnit.trim() || rabItem.unit || 'unit';
       showToast(
         'success',
-        'Bahan Produksi Item Disimpan',
+        'Acuan Bahan & Jasa Disimpan',
         syncUnitPrice !== undefined
           ? `${rabItem.item_name} diperbarui beserta harga satuan RAB.`
-          : `${materials.length} bahan tersimpan pada ${rabItem.item_name}.`
+          : `${materials.length} bahan & jasa ${formatRupiah(serviceUnitPrice)}/${shownServiceUnit} tersimpan.`
       );
       await loadProjectDetail(selectedProject.id);
     } catch (err) {
-      const msg = extractErrorMessage(err, 'Gagal menyimpan bahan produksi item.');
+      const msg = extractErrorMessage(err, 'Gagal menyimpan acuan bahan & jasa item.');
       showToast('error', 'Gagal Menyimpan', msg);
       throw err;
     }
@@ -830,6 +868,12 @@ export function ProjectsModule({
       progress: Math.min(100, Math.max(0, Math.round(nextProgress))),
       status: nextStatus,
       materials: patch.materials !== undefined ? patch.materials : meta.materials,
+      service_unit_price:
+        patch.service_unit_price !== undefined ? patch.service_unit_price : meta.service_unit_price,
+      service_unit:
+        patch.service_unit !== undefined ? patch.service_unit : meta.service_unit,
+      service_volume:
+        patch.service_volume !== undefined ? patch.service_volume : meta.service_volume,
     };
 
     const nextNotes = serializeRabTimelineMeta(cleanNotes, nextMeta);
@@ -981,6 +1025,23 @@ export function ProjectsModule({
     [rabItems]
   );
 
+  const rabReferenceTotals = useMemo(() => {
+    let materialsEstimate = 0;
+    let serviceEstimate = 0;
+    for (const item of rabItems) {
+      const b = computeRabItemReferenceBreakdown(item);
+      materialsEstimate += b.materialsTotal;
+      serviceEstimate += b.serviceTotal;
+    }
+    const totalModalEstimate = materialsEstimate + serviceEstimate;
+    return {
+      materialsEstimate,
+      serviceEstimate,
+      totalModalEstimate,
+      rabMarginProfit: totalRab - totalModalEstimate,
+    };
+  }, [rabItems, totalRab]);
+
   const totalWorkerContract = useMemo(
     () => workerPayments.reduce((sum, w) => sum + Number(w.contract_value || 0), 0),
     [workerPayments]
@@ -1000,6 +1061,7 @@ export function ProjectsModule({
   const totalRealizationCost = totalMaterialCost + totalWorkerContract;
   const netProfit = projectValue - totalRealizationCost;
   const profitMarginPct = projectValue > 0 ? (netProfit / projectValue) * 100 : 0;
+  const rabProjectedProfitVsContract = projectValue - rabReferenceTotals.totalModalEstimate;
 
   return (
     <div className="space-y-6">
@@ -2017,10 +2079,10 @@ export function ProjectsModule({
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h3 className="text-base font-semibold text-slate-900">
-                        Rencana Anggaran Biaya (RAB) &amp; Bahan Produksi
+                        Rencana Anggaran Biaya (RAB) — Acuan Bahan &amp; Jasa Unit
                       </h3>
                       <p className="text-xs text-slate-500">
-                        Daftar item pekerjaan proyek beserta rincian bahan produksi per item (terhubung ke Timeline &amp; Database Bahan).
+                        RAB hanya berfungsi sebagai acuan proyeksi laba rugi; harga bahan di sini tidak menjadi patokan harga beli di Belanja Bahan.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -2049,9 +2111,14 @@ export function ProjectsModule({
                       onSubmit={handleSaveRab}
                       className="rounded-xl border border-blue-200 bg-white p-5 space-y-5"
                     >
-                      <h4 className="text-sm font-semibold text-slate-900">
-                        {editingRab ? 'Edit Item RAB' : 'Tambah Item Pekerjaan RAB'}
-                      </h4>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-sm font-semibold text-slate-900">
+                          {editingRab ? 'Edit Item RAB' : 'Tambah Item Pekerjaan RAB'}
+                        </h4>
+                        <span className="text-[11px] text-slate-500">
+                          Acuan estimasi RAB (tidak memengaruhi harga beli gudang)
+                        </span>
+                      </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
                         <div>
                           <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -2100,17 +2167,27 @@ export function ProjectsModule({
                             </label>
                             <input
                               type="text"
+                              list="rab-unit-presets"
                               required
                               value={rabForm.unit}
                               onChange={(e) => setRabForm({ ...rabForm, unit: e.target.value })}
-                              placeholder="m2 / ls"
+                              placeholder="m2 / m' / unit"
                               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
                             />
+                            <datalist id="rab-unit-presets">
+                              <option value="m2" />
+                              <option value="m'" />
+                              <option value="unit" />
+                              <option value="m3" />
+                              <option value="ls" />
+                              <option value="set" />
+                              <option value="pcs" />
+                            </datalist>
                           </div>
                         </div>
-                        <div>
+                        <div className="lg:col-span-2">
                           <label className="block text-xs font-medium text-slate-700 mb-1">
-                            Harga Satuan (Rp)
+                            Harga Satuan RAB (Rp)
                           </label>
                           <input
                             type="number"
@@ -2164,161 +2241,296 @@ export function ProjectsModule({
                         </div>
                       </div>
 
-                      {/* Komposisi Bahan Produksi Item di Dalam Form RAB */}
-                      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <Boxes className="h-4 w-4 text-blue-700" />
-                            <span className="text-xs font-semibold text-slate-800">
-                              Bahan-Bahan Produksi Item ({rabMaterialsDraft.length})
-                            </span>
-                          </div>
-                          {rabMaterialsDraft.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const vol = Math.max(0.01, parseFloat(rabForm.volume || '1') || 1);
-                                const totalMat = computeRabMaterialsTotal(rabMaterialsDraft);
-                                const unitFromMat = Math.round(totalMat / vol);
-                                setRabForm({ ...rabForm, unit_price: String(unitFromMat) });
-                              }}
-                              className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
-                            >
-                              Terapkan Total Bahan ke Harga Satuan (
-                              {formatRupiah(
-                                Math.round(
-                                  computeRabMaterialsTotal(rabMaterialsDraft) /
-                                    Math.max(0.01, parseFloat(rabForm.volume || '1') || 1)
-                                )
-                              )}
-                              )
-                            </button>
-                          )}
-                        </div>
+                      {/* Komposisi Bahan Produksi & Biaya Jasa Acuan Item di Dalam Form RAB */}
+                      {(() => {
+                        const draftVol = Math.max(0.01, parseFloat(rabForm.volume || '1') || 1);
+                        const draftMatTotal = computeRabMaterialsTotal(rabMaterialsDraft);
+                        const draftServiceUnit =
+                          rabForm.service_unit.trim() || rabForm.unit.trim() || 'unit';
+                        const parsedCustomSvcVol = parseFloat(rabForm.service_volume || '0');
+                        const draftServiceVol =
+                          !Number.isNaN(parsedCustomSvcVol) && parsedCustomSvcVol > 0
+                            ? parsedCustomSvcVol
+                            : draftVol;
+                        const draftServiceRate = Math.max(
+                          0,
+                          parseFloat(rabForm.service_unit_price || '0') || 0
+                        );
+                        const draftServiceTotal = computeRabServiceTotal(
+                          draftVol,
+                          draftServiceRate,
+                          draftServiceVol
+                        );
+                        const draftModalTotal = draftMatTotal + draftServiceTotal;
+                        const draftModalPerUnit = Math.round(draftModalTotal / draftVol);
+                        const draftRabSubtotal =
+                          draftVol * Math.max(0, parseFloat(rabForm.unit_price || '0') || 0);
+                        const draftEstProfit = draftRabSubtotal - draftModalTotal;
 
-                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
-                          <div className="sm:col-span-4">
-                            <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                              Pilih dari Database Bahan
-                            </label>
-                            <select
-                              value={rabMatSelectedDbId}
-                              onChange={(e) => handleSelectDbMaterialInRabForm(e.target.value)}
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
-                            >
-                              <option value="">-- Pilih / Ketik Manual --</option>
-                              {productionMaterials.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.name} ({formatRupiah(m.unit_price)}/{m.unit})
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                          <div className="sm:col-span-3">
-                            <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                              Nama Bahan
-                            </label>
-                            <input
-                              type="text"
-                              value={rabMatName}
-                              onChange={(e) => {
-                                setRabMatName(e.target.value);
-                                if (rabMatSelectedDbId) setRabMatSelectedDbId('');
-                              }}
-                              placeholder="Nama bahan"
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
-                            />
-                          </div>
-                          <div className="sm:col-span-1">
-                            <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                              Qty
-                            </label>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0.01"
-                              value={rabMatQty}
-                              onChange={(e) => setRabMatQty(e.target.value)}
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-mono focus:border-blue-700 focus:outline-none"
-                            />
-                          </div>
-                          <div className="sm:col-span-1">
-                            <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                              Satuan
-                            </label>
-                            <input
-                              type="text"
-                              value={rabMatUnit}
-                              onChange={(e) => setRabMatUnit(e.target.value)}
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
-                            />
-                          </div>
-                          <div className="sm:col-span-2">
-                            <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                              Harga (Rp)
-                            </label>
-                            <input
-                              type="number"
-                              min="0"
-                              value={rabMatPrice}
-                              onChange={(e) => setRabMatPrice(e.target.value)}
-                              placeholder="0"
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono focus:border-blue-700 focus:outline-none"
-                            />
-                          </div>
-                          <div className="sm:col-span-1">
-                            <button
-                              type="button"
-                              onClick={handleAddDraftMaterialInRabForm}
-                              className="w-full inline-flex items-center justify-center rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
-                            >
-                              <Plus className="h-4 w-4" />
-                            </button>
-                          </div>
-                        </div>
-
-                        {rabMaterialsDraft.length > 0 && (
-                          <div className="rounded-lg border border-slate-200 bg-white divide-y divide-slate-100 text-xs">
-                            {rabMaterialsDraft.map((mat) => (
-                              <div
-                                key={mat.id}
-                                className="px-3 py-2 flex items-center justify-between gap-2"
-                              >
-                                <span className="font-medium text-slate-800">
-                                  {mat.name}{' '}
-                                  <span className="font-mono text-slate-500">
-                                    ({formatNumber(mat.quantity)} {mat.unit} ×{' '}
-                                    {formatRupiah(mat.unit_price)})
-                                  </span>
+                        return (
+                          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <Boxes className="h-4 w-4 text-blue-700" />
+                                <span className="text-xs font-semibold text-slate-800">
+                                  Bahan Produksi Acuan ({rabMaterialsDraft.length}) &amp; Jasa Unit
                                 </span>
-                                <div className="flex items-center gap-3">
-                                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                                    {formatRupiah(mat.quantity * mat.unit_price)}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setRabMaterialsDraft((prev) =>
-                                        prev.filter((x) => x.id !== mat.id)
-                                      )
-                                    }
-                                    className="text-slate-400 hover:text-red-700 cursor-pointer"
-                                    aria-label={`Hapus ${mat.name}`}
-                                  >
-                                    <Trash2 className="h-3.5 w-3.5" />
-                                  </button>
+                              </div>
+                              {draftModalTotal > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRabForm({
+                                      ...rabForm,
+                                      unit_price: String(draftModalPerUnit),
+                                    })
+                                  }
+                                  className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                                >
+                                  Terapkan Modal (Bahan + Jasa) ke Harga Satuan (
+                                  {formatRupiah(draftModalPerUnit)})
+                                </button>
+                              )}
+                            </div>
+
+                            {/* Biaya Jasa Pengerjaan (m2 / m' / unit) */}
+                            <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] font-semibold text-slate-800">
+                                  Biaya Jasa Pengerjaan (Pengalian Satuan: m2, m&apos;, atau unit)
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {(['m2', "m'", 'unit'] as const).map((preset) => (
+                                    <button
+                                      key={preset}
+                                      type="button"
+                                      onClick={() =>
+                                        setRabForm({ ...rabForm, service_unit: preset })
+                                      }
+                                      className={`rounded border px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                                        draftServiceUnit === preset
+                                          ? 'border-blue-700 bg-blue-50 text-blue-800'
+                                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                                      }`}
+                                    >
+                                      {preset}
+                                    </button>
+                                  ))}
                                 </div>
                               </div>
-                            ))}
-                            <div className="px-3 py-2 bg-slate-50 flex items-center justify-between font-semibold">
-                              <span className="text-slate-700">Total Biaya Bahan Item</span>
-                              <span className="font-mono text-slate-900 tabular-nums">
-                                {formatRupiah(computeRabMaterialsTotal(rabMaterialsDraft))}
-                              </span>
+                              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                                <div className="sm:col-span-3">
+                                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                    Satuan Jasa
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={rabForm.service_unit}
+                                    onChange={(e) =>
+                                      setRabForm({ ...rabForm, service_unit: e.target.value })
+                                    }
+                                    placeholder={rabForm.unit || 'm2 / m\' / unit'}
+                                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                                  />
+                                </div>
+                                <div className="sm:col-span-3">
+                                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                    Qty Pengali ({draftServiceUnit})
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    value={rabForm.service_volume}
+                                    onChange={(e) =>
+                                      setRabForm({ ...rabForm, service_volume: e.target.value })
+                                    }
+                                    placeholder={rabForm.volume || '1'}
+                                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono focus:border-blue-700 focus:outline-none"
+                                  />
+                                </div>
+                                <div className="sm:col-span-3">
+                                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                    Tarif Jasa / {draftServiceUnit} (Rp)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    value={rabForm.service_unit_price}
+                                    onChange={(e) =>
+                                      setRabForm({
+                                        ...rabForm,
+                                        service_unit_price: e.target.value,
+                                      })
+                                    }
+                                    placeholder="0"
+                                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono focus:border-blue-700 focus:outline-none"
+                                  />
+                                </div>
+                                <div className="sm:col-span-3 text-left sm:text-right">
+                                  <p className="text-[11px] text-slate-500 tabular-nums">
+                                    {formatNumber(draftServiceVol)} {draftServiceUnit} ×{' '}
+                                    {formatRupiah(draftServiceRate)}
+                                  </p>
+                                  <p className="text-xs font-mono font-bold text-slate-900 tabular-nums">
+                                    = {formatRupiah(draftServiceTotal)}
+                                  </p>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                              <div className="sm:col-span-4">
+                                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                  Pilih dari Database Bahan
+                                </label>
+                                <select
+                                  value={rabMatSelectedDbId}
+                                  onChange={(e) => handleSelectDbMaterialInRabForm(e.target.value)}
+                                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                                >
+                                  <option value="">-- Pilih / Ketik Manual --</option>
+                                  {productionMaterials.map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                      {m.name} ({formatRupiah(m.unit_price)}/{m.unit})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div className="sm:col-span-3">
+                                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                  Nama Bahan
+                                </label>
+                                <input
+                                  type="text"
+                                  value={rabMatName}
+                                  onChange={(e) => {
+                                    setRabMatName(e.target.value);
+                                    if (rabMatSelectedDbId) setRabMatSelectedDbId('');
+                                  }}
+                                  placeholder="Nama bahan"
+                                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                                />
+                              </div>
+                              <div className="sm:col-span-1">
+                                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                  Qty
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0.01"
+                                  value={rabMatQty}
+                                  onChange={(e) => setRabMatQty(e.target.value)}
+                                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-mono focus:border-blue-700 focus:outline-none"
+                                />
+                              </div>
+                              <div className="sm:col-span-1">
+                                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                  Satuan
+                                </label>
+                                <input
+                                  type="text"
+                                  value={rabMatUnit}
+                                  onChange={(e) => setRabMatUnit(e.target.value)}
+                                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                                />
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                  Harga Acuan (Rp)
+                                </label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={rabMatPrice}
+                                  onChange={(e) => setRabMatPrice(e.target.value)}
+                                  placeholder="0"
+                                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono focus:border-blue-700 focus:outline-none"
+                                />
+                              </div>
+                              <div className="sm:col-span-1">
+                                <button
+                                  type="button"
+                                  onClick={handleAddDraftMaterialInRabForm}
+                                  className="w-full inline-flex items-center justify-center rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
+                                >
+                                  <Plus className="h-4 w-4" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {rabMaterialsDraft.length > 0 && (
+                              <div className="rounded-lg border border-slate-200 bg-white divide-y divide-slate-100 text-xs">
+                                {rabMaterialsDraft.map((mat) => (
+                                  <div
+                                    key={mat.id}
+                                    className="px-3 py-2 flex items-center justify-between gap-2"
+                                  >
+                                    <span className="font-medium text-slate-800">
+                                      {mat.name}{' '}
+                                      <span className="font-mono text-slate-500">
+                                        ({formatNumber(mat.quantity)} {mat.unit} ×{' '}
+                                        {formatRupiah(mat.unit_price)})
+                                      </span>
+                                    </span>
+                                    <div className="flex items-center gap-3">
+                                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                                        {formatRupiah(mat.quantity * mat.unit_price)}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setRabMaterialsDraft((prev) =>
+                                            prev.filter((x) => x.id !== mat.id)
+                                          )
+                                        }
+                                        className="text-slate-400 hover:text-red-700 cursor-pointer"
+                                        aria-label={`Hapus ${mat.name}`}
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            <div className="rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs tabular-nums">
+                              <div>
+                                <p className="text-[11px] text-slate-500">Acuan Bahan Item</p>
+                                <p className="font-mono font-semibold text-slate-900">
+                                  {formatRupiah(draftMatTotal)}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-[11px] text-slate-500">
+                                  Acuan Jasa ({formatNumber(draftServiceVol)} {draftServiceUnit})
+                                </p>
+                                <p className="font-mono font-semibold text-slate-900">
+                                  {formatRupiah(draftServiceTotal)}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-[11px] text-slate-500">Total Modal Acuan</p>
+                                <p className="font-mono font-bold text-slate-900">
+                                  {formatRupiah(draftModalTotal)}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-[11px] text-slate-500">Proyeksi Laba Item</p>
+                                <p
+                                  className={`font-mono font-bold ${
+                                    draftEstProfit >= 0 ? 'text-emerald-700' : 'text-red-700'
+                                  }`}
+                                >
+                                  {formatRupiah(draftEstProfit)}
+                                </p>
+                              </div>
                             </div>
                           </div>
-                        )}
-                      </div>
+                        );
+                      })()}
 
                       <div className="flex items-center justify-end gap-2">
                         <button
@@ -2351,7 +2563,7 @@ export function ProjectsModule({
                             <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                               <th className="py-3 px-4">Kategori</th>
                               <th className="py-3 px-4">Item Pekerjaan</th>
-                              <th className="py-3 px-4">Bahan Produksi</th>
+                              <th className="py-3 px-4">Bahan &amp; Jasa (Acuan)</th>
                               <th className="py-3 px-4">Jadwal &amp; Progress</th>
                               <th className="py-3 px-4 text-right">Volume</th>
                               <th className="py-3 px-4 text-right">Harga Satuan</th>
@@ -2363,7 +2575,9 @@ export function ProjectsModule({
                             {rabItems.map((item) => {
                               const { cleanNotes, meta } = parseRabTimelineMeta(item.notes);
                               const materials = meta.materials || [];
-                              const matTotal = computeRabMaterialsTotal(materials);
+                              const breakdown = computeRabItemReferenceBreakdown(item);
+                              const hasReferenceData =
+                                materials.length > 0 || breakdown.serviceUnitPrice > 0;
                               return (
                                 <tr key={item.id} className="hover:bg-slate-50/70">
                                   <td className="py-3 px-4 text-xs font-medium text-slate-600">
@@ -2379,18 +2593,29 @@ export function ProjectsModule({
                                     <button
                                       type="button"
                                       onClick={() => setManagingMaterialsRabItem(item)}
-                                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
-                                        materials.length > 0
-                                          ? 'border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100'
+                                      className={`inline-flex flex-col items-start gap-0.5 rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium cursor-pointer transition-colors ${
+                                        hasReferenceData
+                                          ? 'border-blue-200 bg-blue-50 text-blue-900 hover:bg-blue-100'
                                           : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
                                       }`}
                                     >
-                                      <Boxes className="h-3.5 w-3.5 shrink-0" />
-                                      <span>
-                                        {materials.length > 0
-                                          ? `${materials.length} Bahan · ${formatRupiah(matTotal)}`
-                                          : '+ Input Bahan'}
+                                      <span className="inline-flex items-center gap-1.5">
+                                        <Boxes className="h-3.5 w-3.5 shrink-0 text-blue-700" />
+                                        <span>
+                                          {materials.length > 0
+                                            ? `${materials.length} Bahan · ${formatRupiah(breakdown.materialsTotal)}`
+                                            : '+ Input Bahan & Jasa'}
+                                        </span>
                                       </span>
+                                      {breakdown.serviceUnitPrice > 0 && (
+                                        <span className="text-[11px] font-mono text-slate-600 tabular-nums">
+                                          Jasa: {formatRupiah(breakdown.serviceUnitPrice)}/
+                                          {breakdown.serviceUnit} ×{' '}
+                                          {formatNumber(breakdown.serviceVolume)}{' '}
+                                          {breakdown.serviceUnit} (
+                                          {formatRupiah(breakdown.serviceTotal)})
+                                        </span>
+                                      )}
                                     </button>
                                   </td>
                                   <td className="py-3 px-4 text-xs">
@@ -2425,7 +2650,18 @@ export function ProjectsModule({
                                     {formatRupiah(item.unit_price)}
                                   </td>
                                   <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
-                                    {formatRupiah(item.total_price)}
+                                    <div>{formatRupiah(item.total_price)}</div>
+                                    {hasReferenceData && (
+                                      <div
+                                        className={`text-[11px] font-medium mt-0.5 ${
+                                          breakdown.estimatedProfit >= 0
+                                            ? 'text-emerald-700'
+                                            : 'text-red-700'
+                                        }`}
+                                      >
+                                        Est. Laba: {formatRupiah(breakdown.estimatedProfit)}
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="py-3 px-4 text-right whitespace-nowrap">
                                     <button
@@ -2450,6 +2686,38 @@ export function ProjectsModule({
                             })}
                           </tbody>
                           <tfoot>
+                            <tr className="border-t border-slate-200 bg-slate-50 text-xs text-slate-600">
+                              <td colSpan={8} className="py-2.5 px-4">
+                                <div className="flex flex-wrap items-center justify-between gap-3 tabular-nums">
+                                  <span>
+                                    Acuan Bahan:{' '}
+                                    <strong className="font-mono text-slate-900">
+                                      {formatRupiah(rabReferenceTotals.materialsEstimate)}
+                                    </strong>{' '}
+                                    · Acuan Jasa Unit:{' '}
+                                    <strong className="font-mono text-slate-900">
+                                      {formatRupiah(rabReferenceTotals.serviceEstimate)}
+                                    </strong>{' '}
+                                    · Total Modal Acuan:{' '}
+                                    <strong className="font-mono text-slate-900">
+                                      {formatRupiah(rabReferenceTotals.totalModalEstimate)}
+                                    </strong>
+                                  </span>
+                                  <span>
+                                    Proyeksi Laba Acuan RAB:{' '}
+                                    <strong
+                                      className={`font-mono ${
+                                        rabReferenceTotals.rabMarginProfit >= 0
+                                          ? 'text-emerald-700'
+                                          : 'text-red-700'
+                                      }`}
+                                    >
+                                      {formatRupiah(rabReferenceTotals.rabMarginProfit)}
+                                    </strong>
+                                  </span>
+                                </div>
+                              </td>
+                            </tr>
                             <tr className="border-t border-slate-200 bg-slate-50 font-semibold text-sm">
                               <td colSpan={6} className="py-3 px-4 text-right text-slate-700">
                                 Total RAB Proyek
@@ -2712,14 +2980,182 @@ export function ProjectsModule({
               {/* SUB-TAB 4: REALISASI & LABA RUGI */}
               {activeTab === 'profit' && (
                 <div className="space-y-6">
+                  {/* Perbandingan Acuan RAB vs Realisasi Aktual */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+                    <div>
+                      <h3 className="text-base font-semibold text-slate-900">
+                        Perbandingan Acuan RAB vs Realisasi Aktual
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        RAB (bahan produksi &amp; biaya jasa unit) hanya digunakan sebagai acuan proyeksi laba rugi. Realisasi tetap dihitung dari harga beli aktual di Belanja Bahan &amp; Gudang serta Jasa Tukang sebenarnya.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                      {/* Kolom Acuan RAB */}
+                      <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 space-y-2.5 text-xs">
+                        <div className="flex items-center justify-between border-b border-blue-200/70 pb-2">
+                          <span className="font-semibold text-blue-950 text-sm">
+                            Acuan / Estimasi RAB (Rencana)
+                          </span>
+                          <span className="font-mono font-semibold text-blue-800">
+                            {rabItems.length} item RAB
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">Total Anggaran Penawaran RAB</span>
+                          <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                            {formatRupiah(totalRab)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">Estimasi Bahan Produksi (Acuan RAB)</span>
+                          <span className="font-mono text-slate-900 tabular-nums">
+                            {formatRupiah(rabReferenceTotals.materialsEstimate)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">Estimasi Biaya Jasa Unit (Acuan RAB)</span>
+                          <span className="font-mono text-slate-900 tabular-nums">
+                            {formatRupiah(rabReferenceTotals.serviceEstimate)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between pt-2 border-t border-blue-200/70 font-semibold">
+                          <span className="text-slate-800">Total Modal Acuan RAB (Bahan + Jasa)</span>
+                          <span className="font-mono text-slate-900 tabular-nums">
+                            {formatRupiah(rabReferenceTotals.totalModalEstimate)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">Proyeksi Laba Acuan (vs Total RAB)</span>
+                          <span
+                            className={`font-mono font-bold tabular-nums ${
+                              rabReferenceTotals.rabMarginProfit >= 0
+                                ? 'text-emerald-700'
+                                : 'text-red-700'
+                            }`}
+                          >
+                            {formatRupiah(rabReferenceTotals.rabMarginProfit)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">Proyeksi Laba Acuan (vs Nilai Kontrak)</span>
+                          <span
+                            className={`font-mono font-bold tabular-nums ${
+                              rabProjectedProfitVsContract >= 0
+                                ? 'text-emerald-700'
+                                : 'text-red-700'
+                            }`}
+                          >
+                            {formatRupiah(rabProjectedProfitVsContract)}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Kolom Realisasi Aktual */}
+                      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5 text-xs">
+                        <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                          <span className="font-semibold text-slate-900 text-sm">
+                            Realisasi Aktual Lapangan
+                          </span>
+                          <span className="font-mono font-semibold text-slate-700">
+                            Harga Beli &amp; Upah Sebenarnya
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">Nilai Kontrak Proyek</span>
+                          <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                            {formatRupiah(projectValue)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between items-start gap-2">
+                          <div>
+                            <span className="text-slate-600">Realisasi Bahan (Stok Gudang)</span>
+                            {rabReferenceTotals.materialsEstimate > 0 && (
+                              <p className="text-[11px] text-slate-500 tabular-nums">
+                                Selisih vs Acuan:{' '}
+                                <span
+                                  className={
+                                    totalMaterialCost <= rabReferenceTotals.materialsEstimate
+                                      ? 'text-emerald-700 font-medium'
+                                      : 'text-red-700 font-medium'
+                                  }
+                                >
+                                  {totalMaterialCost <= rabReferenceTotals.materialsEstimate
+                                    ? `Hemat ${formatRupiah(
+                                        rabReferenceTotals.materialsEstimate - totalMaterialCost
+                                      )}`
+                                    : `Lebih ${formatRupiah(
+                                        totalMaterialCost - rabReferenceTotals.materialsEstimate
+                                      )}`}
+                                </span>
+                              </p>
+                            )}
+                          </div>
+                          <span className="font-mono text-slate-900 tabular-nums">
+                            {formatRupiah(totalMaterialCost)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between items-start gap-2">
+                          <div>
+                            <span className="text-slate-600">
+                              Realisasi Jasa Tukang (Borongan &amp; Harian)
+                            </span>
+                            {rabReferenceTotals.serviceEstimate > 0 && (
+                              <p className="text-[11px] text-slate-500 tabular-nums">
+                                Selisih vs Acuan:{' '}
+                                <span
+                                  className={
+                                    totalWorkerContract <= rabReferenceTotals.serviceEstimate
+                                      ? 'text-emerald-700 font-medium'
+                                      : 'text-red-700 font-medium'
+                                  }
+                                >
+                                  {totalWorkerContract <= rabReferenceTotals.serviceEstimate
+                                    ? `Hemat ${formatRupiah(
+                                        rabReferenceTotals.serviceEstimate - totalWorkerContract
+                                      )}`
+                                    : `Lebih ${formatRupiah(
+                                        totalWorkerContract - rabReferenceTotals.serviceEstimate
+                                      )}`}
+                                </span>
+                              </p>
+                            )}
+                          </div>
+                          <span className="font-mono text-slate-900 tabular-nums">
+                            {formatRupiah(totalWorkerContract)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between pt-2 border-t border-slate-200 font-semibold">
+                          <span className="text-slate-800">Total Biaya Realisasi Aktual</span>
+                          <span className="font-mono text-slate-900 tabular-nums">
+                            {formatRupiah(totalRealizationCost)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="font-semibold text-slate-800">
+                            {netProfit >= 0 ? 'Laba Bersih Aktual' : 'Rugi Aktual'}
+                          </span>
+                          <span
+                            className={`font-mono font-bold tabular-nums ${
+                              netProfit >= 0 ? 'text-emerald-700' : 'text-red-700'
+                            }`}
+                          >
+                            {formatRupiah(netProfit)} ({profitMarginPct.toFixed(1)}%)
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="rounded-xl border border-slate-200 bg-white p-6">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-200">
                       <div>
                         <h3 className="text-base font-semibold text-slate-900">
-                          Laporan Laba Rugi Proyek
+                          Laporan Laba Rugi Proyek (Realisasi)
                         </h3>
                         <p className="text-xs text-slate-500">
-                          Rumus: Nilai Proyek − (Total Realisasi Bahan + Total Jasa Tukang)
+                          Rumus: Nilai Kontrak Proyek − (Total Realisasi Bahan + Total Jasa Tukang)
                         </p>
                       </div>
                       <span
@@ -2742,7 +3178,7 @@ export function ProjectsModule({
                         <div>
                           <span className="text-slate-700">Total Realisasi Bahan (Gudang)</span>
                           <p className="text-xs text-slate-400 tabular-nums">
-                            {projectMaterialUsages.length} kali pengambilan material dari gudang
+                            {projectMaterialUsages.length} kali pengambilan material dari gudang (berdasarkan harga beli aktual)
                           </p>
                         </div>
                         <span className="font-mono tabular-nums text-slate-900">
