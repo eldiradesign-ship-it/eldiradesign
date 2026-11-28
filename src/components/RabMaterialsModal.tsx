@@ -1,6 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Boxes, ExternalLink, Plus, Trash2, X } from 'lucide-react';
-import { cleanCatalogLabel, normalizeCatalogKey } from '../lib/catalog';
+import {
+  cleanCatalogLabel,
+  DEFAULT_MATERIAL_CATEGORIES,
+  dedupeCatalogStrings,
+  loadCustomMaterialCategories,
+  normalizeCatalogKey,
+  saveCustomMaterialCategory,
+} from '../lib/catalog';
 import { ensureProductionMaterialsSynced } from '../lib/db';
 import { formatNumber, formatRupiah } from '../lib/format';
 import {
@@ -55,10 +62,45 @@ export function RabMaterialsModal({
   // Quick Add Row State
   const [selectedDbId, setSelectedDbId] = useState('');
   const [customName, setCustomName] = useState('');
+  const [customCategory, setCustomCategory] = useState('Material Bangunan');
   const [customUnit, setCustomUnit] = useState('pcs');
   const [customQty, setCustomQty] = useState('1');
   const [customPrice, setCustomPrice] = useState('');
   const [savingToDb, setSavingToDb] = useState(false);
+  const [customMaterialCategories, setCustomMaterialCategories] = useState<string[]>(() =>
+    loadCustomMaterialCategories()
+  );
+
+  const allMaterialCategories = useMemo(
+    () =>
+      dedupeCatalogStrings([
+        ...DEFAULT_MATERIAL_CATEGORIES,
+        ...customMaterialCategories,
+        ...productionMaterials.map((m) => m.category),
+      ]),
+    [customMaterialCategories, productionMaterials]
+  );
+
+  const materialCategoryOptions = useMemo(
+    () => allMaterialCategories.map((cat) => ({ id: cat, label: cat })),
+    [allMaterialCategories]
+  );
+
+  const handleCreateMaterialCategory = (rawName: string): string | null => {
+    const res = saveCustomMaterialCategory(rawName, allMaterialCategories);
+    if (!res) return null;
+    if (!res.created) {
+      showToast(
+        'info',
+        'Kategori Sudah Tersedia',
+        `Kategori "${res.label}" sudah ada sehingga langsung dipilih.`
+      );
+      return res.label;
+    }
+    setCustomMaterialCategories(loadCustomMaterialCategories());
+    showToast('success', 'Kategori Ditambahkan', `Kategori "${res.label}" siap digunakan.`);
+    return res.label;
+  };
 
   useEffect(() => {
     if (!rabItem) return;
@@ -75,6 +117,7 @@ export function RabMaterialsModal({
     );
     setSelectedDbId('');
     setCustomName('');
+    setCustomCategory('Material Bangunan');
     setCustomUnit('pcs');
     setCustomQty('1');
     setCustomPrice('');
@@ -112,6 +155,7 @@ export function RabMaterialsModal({
     const found = productionMaterials.find((m) => m.id === matId);
     if (found) {
       setCustomName(found.name);
+      setCustomCategory(found.category || 'Material Bangunan');
       setCustomUnit(found.unit || 'pcs');
       setCustomPrice(String(found.unit_price));
     }
@@ -119,6 +163,7 @@ export function RabMaterialsModal({
 
   const handleAddMaterialRow = async () => {
     const cleanName = cleanCatalogLabel(customName);
+    const cleanCategory = cleanCatalogLabel(customCategory) || 'Material Bangunan';
     const qty = parseFloat(customQty || '0');
     const price = parseFloat(customPrice || '0');
     const cleanUnit = cleanCatalogLabel(customUnit) || 'pcs';
@@ -162,7 +207,7 @@ export function RabMaterialsModal({
           [
             {
               name: cleanName,
-              category: 'Material Bangunan',
+              category: cleanCategory,
               unit: cleanUnit,
               unit_price: price,
               notes: `Ditambahkan otomatis dari Item RAB (${rabItem.item_name})`,
@@ -184,6 +229,7 @@ export function RabMaterialsModal({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       material_id: resolvedMaterialId,
       name: matchedMaster ? matchedMaster.name : cleanName,
+      category: matchedMaster ? matchedMaster.category : cleanCategory,
       unit: cleanUnit,
       quantity: qty,
       unit_price: price,
@@ -192,6 +238,7 @@ export function RabMaterialsModal({
     setMaterials((prev) => [...prev, nextEntry]);
     setSelectedDbId('');
     setCustomName('');
+    setCustomCategory('Material Bangunan');
     setCustomUnit('pcs');
     setCustomQty('1');
     setCustomPrice('');
@@ -216,6 +263,7 @@ export function RabMaterialsModal({
           await ensureProductionMaterialsSynced(
             materials.map((m) => ({
               name: m.name,
+              category: m.category || 'Material Bangunan',
               unit: m.unit,
               unit_price: m.unit_price,
               notes: `Ditambahkan otomatis dari Item RAB (${rabItem.item_name})`,
@@ -402,9 +450,9 @@ export function RabMaterialsModal({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-              <div className="sm:col-span-6">
+              <div className="sm:col-span-4">
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                  Cari / Pilih Bahan dari Bahan Produksi (Otomatis Tersimpan jika Baru)
+                  Cari / Pilih Bahan dari Bahan Produksi
                 </label>
                 <SearchableCombobox
                   value={customName}
@@ -420,8 +468,27 @@ export function RabMaterialsModal({
                     setCustomName(typed);
                   }}
                   createNewLabel={(typed) => `Tambah bahan baru "${typed}" ke Bahan Produksi`}
-                  placeholder="Ketik untuk mencari bahan produksi..."
+                  placeholder="Ketik untuk mencari bahan..."
                   emptyText="Belum ada bahan produksi yang cocok."
+                  inputClassName="py-2 text-xs"
+                />
+              </div>
+
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Kategori Bahan
+                </label>
+                <SearchableCombobox
+                  value={customCategory}
+                  options={materialCategoryOptions}
+                  onSelect={(opt) => setCustomCategory(opt.label)}
+                  onCreateNew={(typed) => {
+                    const added = handleCreateMaterialCategory(typed);
+                    if (added) setCustomCategory(added);
+                  }}
+                  createNewLabel={(typed) => `Tambah kategori "${typed}"`}
+                  placeholder="Pilih / tambah kategori..."
+                  emptyText="Kategori tidak ditemukan."
                   inputClassName="py-2 text-xs"
                 />
               </div>
@@ -438,7 +505,7 @@ export function RabMaterialsModal({
                 />
               </div>
 
-              <div className="sm:col-span-2">
+              <div className="sm:col-span-1">
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">Satuan</label>
                 <input
                   type="text"
@@ -499,7 +566,12 @@ export function RabMaterialsModal({
                   <tbody className="divide-y divide-slate-100">
                     {materials.map((m) => (
                       <tr key={m.id}>
-                        <td className="py-2.5 px-3 font-medium text-slate-900">{m.name}</td>
+                        <td className="py-2.5 px-3">
+                          <p className="font-medium text-slate-900">{m.name}</p>
+                          {m.category && (
+                            <p className="text-[11px] text-slate-500">{m.category}</p>
+                          )}
+                        </td>
                         <td className="py-2 px-3">
                           <input
                             type="number"

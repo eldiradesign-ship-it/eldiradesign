@@ -16,6 +16,11 @@ import {
   signOutAccount,
 } from './lib/db';
 import {
+  analyzeWarehouseAgainstProjectNeeds,
+  loadLowStockRuleConfig,
+  LowStockRuleConfig,
+} from './lib/stockAlert';
+import {
   consumeConnectionHashFromUrl,
   extractErrorMessage,
   getSupabaseClient,
@@ -27,6 +32,7 @@ import {
   MaterialUsage,
   ProductionMaterial,
   Project,
+  ProjectRabItem,
   Purchase,
   Supplier,
   WarehouseStock,
@@ -49,12 +55,16 @@ function AppShell() {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
 
   const [projects, setProjects] = useState<Project[]>([]);
+  const [allRabItems, setAllRabItems] = useState<ProjectRabItem[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [warehouseStock, setWarehouseStock] = useState<WarehouseStock[]>([]);
   const [materialUsage, setMaterialUsage] = useState<MaterialUsage[]>([]);
   const [productionMaterials, setProductionMaterials] = useState<ProductionMaterial[]>([]);
   const [materialsFallback, setMaterialsFallback] = useState(false);
+  const [lowStockConfig, setLowStockConfig] = useState<LowStockRuleConfig>(() =>
+    loadLowStockRuleConfig()
+  );
   const [dataLoading, setDataLoading] = useState(false);
   const [schemaError, setSchemaError] = useState<string | null>(null);
 
@@ -108,6 +118,7 @@ function AppShell() {
       } else {
         setSession(null);
         setProjects([]);
+        setAllRabItems([]);
         setSuppliers([]);
         setPurchases([]);
         setWarehouseStock([]);
@@ -131,6 +142,7 @@ function AppShell() {
     try {
       const bundle = await fetchAllAppData();
       setProjects(bundle.projects);
+      setAllRabItems(bundle.allRabItems);
       setSuppliers(bundle.suppliers);
       setPurchases(bundle.purchases);
       setWarehouseStock(bundle.warehouseStock);
@@ -166,6 +178,7 @@ function AppShell() {
     await signOutAccount();
     setSession(null);
     setProjects([]);
+    setAllRabItems([]);
     setSuppliers([]);
     setPurchases([]);
     setWarehouseStock([]);
@@ -176,8 +189,15 @@ function AppShell() {
   };
 
   const lowStockCount = useMemo(
-    () => warehouseStock.filter((s) => Number(s.quantity) <= Number(s.min_stock)).length,
-    [warehouseStock]
+    () =>
+      analyzeWarehouseAgainstProjectNeeds(
+        warehouseStock,
+        projects,
+        allRabItems,
+        materialUsage,
+        lowStockConfig
+      ).lowStockCount,
+    [warehouseStock, projects, allRabItems, materialUsage, lowStockConfig]
   );
 
   const handleOpenProjectFromDashboard = (projectId: string) => {
@@ -301,8 +321,11 @@ function AppShell() {
           {activeModule === 'gudang' && (
             <GudangModule
               projects={projects}
+              allRabItems={allRabItems}
               warehouseStock={warehouseStock}
               materialUsage={materialUsage}
+              lowStockConfig={lowStockConfig}
+              onUpdateLowStockConfig={setLowStockConfig}
               onReloadAll={loadAllData}
               onNavigate={setActiveModule}
             />

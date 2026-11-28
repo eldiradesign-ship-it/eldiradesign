@@ -254,6 +254,7 @@ function isMissingTableError(err: unknown): boolean {
 
 export async function fetchAllAppData(): Promise<{
   projects: Project[];
+  allRabItems: ProjectRabItem[];
   suppliers: Supplier[];
   purchases: Purchase[];
   warehouseStock: WarehouseStock[];
@@ -263,8 +264,9 @@ export async function fetchAllAppData(): Promise<{
 }> {
   const client = getSupabaseClient();
   if (client) {
-    const [projRes, supRes, purRes, stockRes, usageRes, matRes] = await Promise.all([
+    const [projRes, rabRes, supRes, purRes, stockRes, usageRes, matRes] = await Promise.all([
       client.from('projects').select('*').order('created_at', { ascending: false }),
+      client.from('project_rab_items').select('*').order('created_at', { ascending: true }),
       client.from('suppliers').select('*').order('name', { ascending: true }),
       client
         .from('purchases')
@@ -281,7 +283,12 @@ export async function fetchAllAppData(): Promise<{
     ]);
 
     const firstError =
-      projRes.error || supRes.error || purRes.error || stockRes.error || usageRes.error;
+      projRes.error ||
+      rabRes.error ||
+      supRes.error ||
+      purRes.error ||
+      stockRes.error ||
+      usageRes.error;
     if (firstError) throw firstError;
 
     let productionMaterials: ProductionMaterial[] = [];
@@ -303,6 +310,7 @@ export async function fetchAllAppData(): Promise<{
 
     return {
       projects: (projRes.data || []) as Project[],
+      allRabItems: (rabRes.data || []) as ProjectRabItem[],
       suppliers: (supRes.data || []) as Supplier[],
       purchases: (purRes.data || []) as Purchase[],
       warehouseStock: (stockRes.data || []) as WarehouseStock[],
@@ -340,6 +348,7 @@ export async function fetchAllAppData(): Promise<{
 
   return {
     projects: [...db.projects].sort((a, b) => b.created_at.localeCompare(a.created_at)),
+    allRabItems: [...db.project_rab_items],
     suppliers: [...db.suppliers].sort((a, b) => a.name.localeCompare(b.name)),
     purchases,
     warehouseStock: [...db.warehouse_stock].sort((a, b) => a.item_name.localeCompare(b.item_name)),

@@ -161,6 +161,7 @@ export interface RabProductionMaterial {
   id: string;
   material_id: string | null;
   name: string;
+  category?: string;
   unit: string;
   quantity: number;
   unit_price: number;

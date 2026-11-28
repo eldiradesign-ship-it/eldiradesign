@@ -31,10 +31,13 @@ import {
 } from '../lib/timeline';
 import {
   cleanCatalogLabel,
+  DEFAULT_MATERIAL_CATEGORIES,
   DEFAULT_RAB_WORK_CATEGORIES,
   dedupeCatalogStrings,
+  loadCustomMaterialCategories,
   loadCustomRabCategories,
   normalizeCatalogKey,
+  saveCustomMaterialCategory,
   saveCustomRabCategory,
 } from '../lib/catalog';
 import {
@@ -166,12 +169,16 @@ export function ProjectsModule({
   const [rabMaterialsDraft, setRabMaterialsDraft] = useState<RabProductionMaterial[]>([]);
   const [rabMatSelectedDbId, setRabMatSelectedDbId] = useState('');
   const [rabMatName, setRabMatName] = useState('');
+  const [rabMatCategory, setRabMatCategory] = useState('Material Bangunan');
   const [rabMatQty, setRabMatQty] = useState('1');
   const [rabMatUnit, setRabMatUnit] = useState('pcs');
   const [rabMatPrice, setRabMatPrice] = useState('');
   const [addingRabMatToDb, setAddingRabMatToDb] = useState(false);
   const [customRabCategories, setCustomRabCategories] = useState<string[]>(() =>
     loadCustomRabCategories()
+  );
+  const [customMaterialCategories, setCustomMaterialCategories] = useState<string[]>(() =>
+    loadCustomMaterialCategories()
   );
   const [managingMaterialsRabItem, setManagingMaterialsRabItem] = useState<ProjectRabItem | null>(
     null
@@ -265,6 +272,41 @@ export function ProjectsModule({
       })),
     [warehouseStock]
   );
+
+  const allMaterialCategories = useMemo(
+    () =>
+      dedupeCatalogStrings([
+        ...DEFAULT_MATERIAL_CATEGORIES,
+        ...customMaterialCategories,
+        ...productionMaterials.map((m) => m.category),
+        ...warehouseStock.map((w) => w.category),
+      ]),
+    [customMaterialCategories, productionMaterials, warehouseStock]
+  );
+
+  const materialCategoryOptions = useMemo(
+    () => allMaterialCategories.map((cat) => ({ id: cat, label: cat })),
+    [allMaterialCategories]
+  );
+
+  const handleAddCustomMaterialCategory = (rawName: string): string | null => {
+    const res = saveCustomMaterialCategory(rawName, allMaterialCategories);
+    if (!res) {
+      showToast('error', 'Nama Kategori Kosong', 'Masukkan nama kategori bahan terlebih dahulu.');
+      return null;
+    }
+    if (!res.created) {
+      showToast(
+        'info',
+        'Kategori Sudah Tersedia',
+        `Kategori "${res.label}" sudah ada sehingga langsung dipilih.`
+      );
+      return res.label;
+    }
+    setCustomMaterialCategories(loadCustomMaterialCategories());
+    showToast('success', 'Kategori Ditambahkan', `Kategori "${res.label}" siap digunakan.`);
+    return res.label;
+  };
 
   const handleAddCustomRabCategory = (rawName: string): string | null => {
     const res = saveCustomRabCategory(rawName, allRabCategories);
@@ -692,6 +734,7 @@ export function ProjectsModule({
     setRabMaterialsDraft([]);
     setRabMatSelectedDbId('');
     setRabMatName('');
+    setRabMatCategory('Material Bangunan');
     setRabMatQty('1');
     setRabMatUnit('pcs');
     setRabMatPrice('');
@@ -721,6 +764,7 @@ export function ProjectsModule({
     setRabMaterialsDraft(parsed.meta.materials || []);
     setRabMatSelectedDbId('');
     setRabMatName('');
+    setRabMatCategory('Material Bangunan');
     setRabMatQty('1');
     setRabMatUnit('pcs');
     setRabMatPrice('');
@@ -732,6 +776,7 @@ export function ProjectsModule({
     const found = productionMaterials.find((m) => m.id === matId);
     if (found) {
       setRabMatName(found.name);
+      setRabMatCategory(found.category || 'Material Bangunan');
       setRabMatUnit(found.unit || 'pcs');
       setRabMatPrice(String(found.unit_price));
     }
@@ -739,6 +784,7 @@ export function ProjectsModule({
 
   const handleAddDraftMaterialInRabForm = async () => {
     const cleanName = cleanCatalogLabel(rabMatName);
+    const cleanCategory = cleanCatalogLabel(rabMatCategory) || 'Material Bangunan';
     const qty = parseFloat(rabMatQty || '0');
     const price = parseFloat(rabMatPrice || '0');
     const cleanUnit = cleanCatalogLabel(rabMatUnit) || 'pcs';
@@ -781,7 +827,7 @@ export function ProjectsModule({
           [
             {
               name: cleanName,
-              category: 'Material Bangunan',
+              category: cleanCategory,
               unit: cleanUnit,
               unit_price: price,
               notes: `Ditambahkan otomatis dari Item RAB (${rabForm.item_name.trim() || 'Item Baru'})`,
@@ -805,6 +851,7 @@ export function ProjectsModule({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         material_id: resolvedMaterialId,
         name: matchedMaster ? matchedMaster.name : cleanName,
+        category: matchedMaster ? matchedMaster.category : cleanCategory,
         unit: cleanUnit,
         quantity: qty,
         unit_price: price,
@@ -812,6 +859,7 @@ export function ProjectsModule({
     ]);
     setRabMatSelectedDbId('');
     setRabMatName('');
+    setRabMatCategory('Material Bangunan');
     setRabMatQty('1');
     setRabMatUnit('pcs');
     setRabMatPrice('');
@@ -845,13 +893,13 @@ export function ProjectsModule({
           await ensureProductionMaterialsSynced(
             rabMaterialsDraft.map((m) => ({
               name: m.name,
+              category: m.category || 'Material Bangunan',
               unit: m.unit,
               unit_price: m.unit_price,
               notes: `Ditambahkan otomatis dari Item RAB (${rabForm.item_name.trim() || 'RAB'})`,
             })),
             userId
           );
-          await onReloadAll();
         } catch {
           // Do not block saving RAB item if master sync encounters transient error
         }
@@ -897,7 +945,7 @@ export function ProjectsModule({
         payload.item_name
       );
       setShowRabForm(false);
-      await loadProjectDetail(selectedProject.id);
+      await Promise.all([loadProjectDetail(selectedProject.id), onReloadAll()]);
     } catch (err) {
       const msg = extractErrorMessage(err, 'Gagal menyimpan item RAB.');
       showToast('error', 'Gagal Menyimpan RAB', msg);
@@ -944,7 +992,7 @@ export function ProjectsModule({
           ? `${rabItem.item_name} diperbarui beserta harga satuan RAB.`
           : `${materials.length} bahan & jasa ${formatRupiah(serviceUnitPrice)}/${shownServiceUnit} tersimpan.`
       );
-      await loadProjectDetail(selectedProject.id);
+      await Promise.all([loadProjectDetail(selectedProject.id), onReloadAll()]);
     } catch (err) {
       const msg = extractErrorMessage(err, 'Gagal menyimpan acuan bahan & jasa item.');
       showToast('error', 'Gagal Menyimpan', msg);
@@ -961,10 +1009,9 @@ export function ProjectsModule({
       if (remainingItems.length > 0) {
         const nextSummary = computeWeightedRabProgress(remainingItems);
         await persistProjectTimeline(selectedProject, { progress: nextSummary.weightedPct });
-        await onReloadAll();
       }
       showToast('success', 'Item RAB Dihapus');
-      await loadProjectDetail(selectedProject.id);
+      await Promise.all([loadProjectDetail(selectedProject.id), onReloadAll()]);
     } catch (err) {
       const msg = extractErrorMessage(err, 'Gagal menghapus item RAB.');
       showToast('error', 'Gagal Menghapus', msg);
@@ -2521,9 +2568,9 @@ export function ProjectsModule({
                             </div>
 
                             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
-                              <div className="sm:col-span-6">
+                              <div className="sm:col-span-4">
                                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                                  Cari / Pilih Bahan dari Bahan Produksi (Otomatis Tersimpan jika Baru)
+                                  Cari / Pilih Bahan dari Bahan Produksi
                                 </label>
                                 <SearchableCombobox
                                   value={rabMatName}
@@ -2536,8 +2583,26 @@ export function ProjectsModule({
                                   createNewLabel={(typed) =>
                                     `Tambah bahan baru "${typed}" ke Bahan Produksi`
                                   }
-                                  placeholder="Ketik untuk mencari bahan produksi..."
+                                  placeholder="Ketik untuk mencari bahan..."
                                   emptyText="Belum ada bahan produksi yang cocok."
+                                  inputClassName="py-1.5 text-xs"
+                                />
+                              </div>
+                              <div className="sm:col-span-3">
+                                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                  Kategori Bahan
+                                </label>
+                                <SearchableCombobox
+                                  value={rabMatCategory}
+                                  options={materialCategoryOptions}
+                                  onSelect={(opt) => setRabMatCategory(opt.label)}
+                                  onCreateNew={(typed) => {
+                                    const added = handleAddCustomMaterialCategory(typed);
+                                    if (added) setRabMatCategory(added);
+                                  }}
+                                  createNewLabel={(typed) => `Tambah kategori "${typed}"`}
+                                  placeholder="Pilih / tambah kategori..."
+                                  emptyText="Kategori tidak ditemukan."
                                   inputClassName="py-1.5 text-xs"
                                 />
                               </div>
@@ -2554,7 +2619,7 @@ export function ProjectsModule({
                                   className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-mono focus:border-blue-700 focus:outline-none"
                                 />
                               </div>
-                              <div className="sm:col-span-2">
+                              <div className="sm:col-span-1">
                                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
                                   Satuan
                                 </label>
@@ -2599,6 +2664,11 @@ export function ProjectsModule({
                                   >
                                     <span className="font-medium text-slate-800">
                                       {mat.name}{' '}
+                                      {mat.category && (
+                                        <span className="text-[11px] font-normal text-slate-500">
+                                          [{mat.category}]
+                                        </span>
+                                      )}{' '}
                                       <span className="font-mono text-slate-500">
                                         ({formatNumber(mat.quantity)} {mat.unit} ×{' '}
                                         {formatRupiah(mat.unit_price)})

@@ -30,10 +30,13 @@ function sanitizeRabMaterials(raw: unknown): RabProductionMaterial[] {
       const obj = m as Record<string, unknown>;
       const qty = Number(obj.quantity ?? 0);
       const price = Number(obj.unit_price ?? 0);
+      const category =
+        typeof obj.category === 'string' && obj.category.trim() ? obj.category.trim() : undefined;
       return {
         id: String(obj.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`),
         material_id: typeof obj.material_id === 'string' && obj.material_id ? obj.material_id : null,
         name: String(obj.name || '').trim(),
+        ...(category ? { category } : {}),
         unit: typeof obj.unit === 'string' && obj.unit.trim() ? obj.unit.trim() : 'pcs',
         quantity: Number.isNaN(qty) || qty < 0 ? 0 : qty,
         unit_price: Number.isNaN(price) || price < 0 ? 0 : price,
