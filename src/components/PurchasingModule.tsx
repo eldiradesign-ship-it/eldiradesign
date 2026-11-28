@@ -14,6 +14,12 @@ import {
   todayISODate,
 } from '../lib/format';
 import {
+  DEFAULT_MATERIAL_CATEGORIES,
+  dedupeCatalogStrings,
+  loadCustomMaterialCategories,
+  saveCustomMaterialCategory,
+} from '../lib/catalog';
+import {
   createPurchaseRecords,
   deletePurchaseRecord,
   deleteSupplierRecord,
@@ -21,17 +27,20 @@ import {
 } from '../lib/db';
 import { extractErrorMessage } from '../lib/supabase';
 import {
+  ProductionMaterial,
   Project,
   Purchase,
   PurchaseStatus,
   Supplier,
 } from '../types/database';
+import { SearchableCombobox } from './SearchableCombobox';
 import { useToast } from './Toast';
 
 interface PurchasingModuleProps {
   suppliers: Supplier[];
   projects: Project[];
   purchases: Purchase[];
+  productionMaterials: ProductionMaterial[];
   onReloadAll: () => Promise<void>;
   userId: string;
 }
@@ -47,36 +56,11 @@ interface DraftPurchaseItem {
   unit_price: string;
 }
 
-const DEFAULT_MATERIAL_CATEGORIES = [
-  'Semen & Perekat',
-  'Besi & Baja',
-  'Pasir, Batu & Bata',
-  'Kayu & Triplek',
-  'Cat & Finishing',
-  'Pipa & Sanitasi',
-  'Listrik & Penerangan',
-  'Material Umum',
-];
-
-const CUSTOM_CATEGORIES_STORAGE_KEY = 'konstruktrack_custom_purchase_categories_v1';
-
-function loadSavedCustomCategories(): string[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = window.localStorage.getItem(CUSTOM_CATEGORIES_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((c): c is string => typeof c === 'string' && c.trim().length > 0);
-  } catch {
-    return [];
-  }
-}
-
 export function PurchasingModule({
   suppliers,
   projects,
   purchases,
+  productionMaterials,
   onReloadAll,
   userId,
 }: PurchasingModuleProps) {
@@ -101,45 +85,58 @@ export function PurchasingModule({
   ]);
   const [submittingPurchase, setSubmittingPurchase] = useState(false);
 
-  // Custom Categories State
+  // Custom Categories State (shared & deduplicated across app)
   const [customCategories, setCustomCategories] = useState<string[]>(() =>
-    loadSavedCustomCategories()
+    loadCustomMaterialCategories()
   );
   const [showAddCategoryBar, setShowAddCategoryBar] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState('');
-  const [addingCategoryForRowKey, setAddingCategoryForRowKey] = useState<string | null>(null);
-  const [rowNewCategoryName, setRowNewCategoryName] = useState('');
 
-  const allCategories = useMemo(() => {
-    const set = new Set<string>(DEFAULT_MATERIAL_CATEGORIES);
-    for (const c of customCategories) {
-      if (c.trim()) set.add(c.trim());
-    }
-    for (const p of purchases) {
-      if (p.category && p.category.trim()) set.add(p.category.trim());
-    }
-    return Array.from(set);
-  }, [customCategories, purchases]);
+  const allCategories = useMemo(
+    () =>
+      dedupeCatalogStrings([
+        ...DEFAULT_MATERIAL_CATEGORIES,
+        ...customCategories,
+        ...productionMaterials.map((m) => m.category),
+        ...purchases.map((p) => p.category),
+        ...suppliers.map((s) => s.category),
+      ]),
+    [customCategories, productionMaterials, purchases, suppliers]
+  );
+
+  const materialOptions = useMemo(
+    () =>
+      productionMaterials.map((m) => ({
+        id: m.id,
+        label: m.name,
+        sublabel: `${m.category} · ${formatRupiah(m.unit_price)}/${m.unit}`,
+        badge: m.unit,
+      })),
+    [productionMaterials]
+  );
+
+  const categoryOptions = useMemo(
+    () => allCategories.map((cat) => ({ id: cat, label: cat })),
+    [allCategories]
+  );
 
   const saveCustomCategoryName = (rawName: string): string | null => {
-    const clean = rawName.trim();
-    if (!clean) {
+    const res = saveCustomMaterialCategory(rawName, allCategories);
+    if (!res) {
       showToast('error', 'Nama Kategori Kosong', 'Masukkan nama kategori terlebih dahulu.');
       return null;
     }
-    const existing = allCategories.find((c) => c.toLowerCase() === clean.toLowerCase());
-    if (existing) {
-      return existing;
+    if (!res.created) {
+      showToast(
+        'info',
+        'Kategori Sudah Tersedia',
+        `Kategori "${res.label}" sudah ada sehingga langsung dipilih untuk menghindari data ganda.`
+      );
+      return res.label;
     }
-    const nextCustom = [...customCategories, clean];
-    setCustomCategories(nextCustom);
-    try {
-      window.localStorage.setItem(CUSTOM_CATEGORIES_STORAGE_KEY, JSON.stringify(nextCustom));
-    } catch {
-      // Ignore storage quota errors
-    }
-    showToast('success', 'Kategori Ditambahkan', `Kategori "${clean}" siap digunakan.`);
-    return clean;
+    setCustomCategories(loadCustomMaterialCategories());
+    showToast('success', 'Kategori Ditambahkan', `Kategori "${res.label}" siap digunakan.`);
+    return res.label;
   };
 
   // Report Filter State
@@ -572,12 +569,16 @@ export function PurchasingModule({
               </div>
             )}
 
+            <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2 text-xs text-blue-950">
+              Pilih material dari daftar <strong>Bahan Produksi</strong> agar tidak ganda. Jika bahan yang sama dibeli kembali dengan harga berbeda, harga stok Gudang &amp; Bahan Produksi otomatis dihitung <strong>rata-rata tertimbang</strong>.
+            </div>
+
             <div className="overflow-x-auto border border-slate-200 rounded-xl">
-              <table className="w-full text-left border-collapse min-w-[760px]">
+              <table className="w-full text-left border-collapse min-w-[780px]">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
-                    <th className="py-2.5 px-3">Nama Barang / Material</th>
-                    <th className="py-2.5 px-3 w-48">Kategori</th>
+                    <th className="py-2.5 px-3">Nama Barang / Material (Bahan Produksi)</th>
+                    <th className="py-2.5 px-3 w-52">Kategori</th>
                     <th className="py-2.5 px-3 w-24">Jumlah</th>
                     <th className="py-2.5 px-3 w-24">Satuan</th>
                     <th className="py-2.5 px-3 w-40">Harga Satuan (Rp)</th>
@@ -591,93 +592,59 @@ export function PurchasingModule({
                     const price = parseFloat(item.unit_price || '0');
                     const subtotal =
                       !Number.isNaN(qty) && !Number.isNaN(price) ? qty * price : 0;
-                    const isAddingRowCategory = addingCategoryForRowKey === item.key;
 
                     return (
                       <tr key={item.key}>
                         <td className="p-2.5">
-                          <input
-                            type="text"
+                          <SearchableCombobox
                             required
                             value={item.item_name}
-                            onChange={(e) =>
-                              updateDraftItem(item.key, 'item_name', e.target.value)
+                            options={materialOptions}
+                            onSelect={(opt) => {
+                              const mat = productionMaterials.find((m) => m.id === opt.id);
+                              setDraftItems((prev) =>
+                                prev.map((row) =>
+                                  row.key === item.key
+                                    ? {
+                                        ...row,
+                                        item_name: mat ? mat.name : opt.label,
+                                        category: mat?.category || row.category,
+                                        unit: mat?.unit || row.unit,
+                                        unit_price: mat
+                                          ? String(mat.unit_price)
+                                          : row.unit_price,
+                                      }
+                                    : row
+                                )
+                              );
+                            }}
+                            onCreateNew={(typed) => {
+                              updateDraftItem(item.key, 'item_name', typed);
+                            }}
+                            createNewLabel={(typed) =>
+                              `Tambah bahan baru "${typed}" ke Bahan Produksi`
                             }
-                            placeholder="Contoh: Semen Tiga Roda 50kg"
-                            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-blue-700 focus:outline-none"
+                            placeholder="Ketik & pilih dari Bahan Produksi..."
+                            emptyText="Belum ada bahan produksi yang cocok."
+                            inputClassName="py-1.5 text-sm"
                           />
                         </td>
                         <td className="p-2.5">
-                          {isAddingRowCategory ? (
-                            <div className="flex items-center gap-1">
-                              <input
-                                type="text"
-                                autoFocus
-                                value={rowNewCategoryName}
-                                onChange={(e) => setRowNewCategoryName(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    const added = saveCustomCategoryName(rowNewCategoryName);
-                                    if (added) {
-                                      updateDraftItem(item.key, 'category', added);
-                                      setAddingCategoryForRowKey(null);
-                                      setRowNewCategoryName('');
-                                    }
-                                  } else if (e.key === 'Escape') {
-                                    setAddingCategoryForRowKey(null);
-                                    setRowNewCategoryName('');
-                                  }
-                                }}
-                                placeholder="Kategori baru..."
-                                className="w-full rounded-lg border border-blue-400 px-2 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const added = saveCustomCategoryName(rowNewCategoryName);
-                                  if (added) {
-                                    updateDraftItem(item.key, 'category', added);
-                                    setAddingCategoryForRowKey(null);
-                                    setRowNewCategoryName('');
-                                  }
-                                }}
-                                className="rounded-md bg-blue-700 px-2 py-1.5 text-[11px] font-medium text-white hover:bg-blue-800 cursor-pointer shrink-0"
-                              >
-                                OK
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setAddingCategoryForRowKey(null);
-                                  setRowNewCategoryName('');
-                                }}
-                                className="rounded-md border border-slate-300 px-1.5 py-1.5 text-[11px] text-slate-600 hover:bg-slate-50 cursor-pointer shrink-0"
-                              >
-                                Batal
-                              </button>
-                            </div>
-                          ) : (
-                            <select
-                              value={item.category}
-                              onChange={(e) => {
-                                if (e.target.value === '__add_new__') {
-                                  setAddingCategoryForRowKey(item.key);
-                                  setRowNewCategoryName('');
-                                } else {
-                                  updateDraftItem(item.key, 'category', e.target.value);
-                                }
-                              }}
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
-                            >
-                              {allCategories.map((cat) => (
-                                <option key={cat} value={cat}>
-                                  {cat}
-                                </option>
-                              ))}
-                              <option value="__add_new__">+ Tambah Kategori Manual...</option>
-                            </select>
-                          )}
+                          <SearchableCombobox
+                            value={item.category}
+                            options={categoryOptions}
+                            onSelect={(opt) => updateDraftItem(item.key, 'category', opt.label)}
+                            onCreateNew={(typed) => {
+                              const added = saveCustomCategoryName(typed);
+                              if (added) {
+                                updateDraftItem(item.key, 'category', added);
+                              }
+                            }}
+                            createNewLabel={(typed) => `Tambah kategori "${typed}"`}
+                            placeholder="Pilih / cari kategori..."
+                            emptyText="Kategori tidak ditemukan."
+                            inputClassName="py-1.5 text-xs"
+                          />
                         </td>
                         <td className="p-2.5">
                           <input
@@ -1047,12 +1014,20 @@ export function PurchasingModule({
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Kategori Material
                 </label>
-                <input
-                  type="text"
+                <SearchableCombobox
                   value={supplierForm.category}
-                  onChange={(e) => setSupplierForm({ ...supplierForm, category: e.target.value })}
-                  placeholder="Material Bangunan / Besi / Elektrikal"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                  options={categoryOptions}
+                  onSelect={(opt) => setSupplierForm({ ...supplierForm, category: opt.label })}
+                  onCreateNew={(typed) => {
+                    const added = saveCustomCategoryName(typed);
+                    if (added) {
+                      setSupplierForm({ ...supplierForm, category: added });
+                    }
+                  }}
+                  createNewLabel={(typed) => `Tambah kategori "${typed}"`}
+                  placeholder="Pilih / ketik kategori supplier..."
+                  emptyText="Kategori tidak ditemukan."
+                  inputClassName="py-2 text-sm"
                 />
               </div>
               <div>

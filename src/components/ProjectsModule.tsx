@@ -30,8 +30,17 @@ import {
   serializeRabTimelineMeta,
 } from '../lib/timeline';
 import {
+  cleanCatalogLabel,
+  DEFAULT_RAB_WORK_CATEGORIES,
+  dedupeCatalogStrings,
+  loadCustomRabCategories,
+  normalizeCatalogKey,
+  saveCustomRabCategory,
+} from '../lib/catalog';
+import {
   deleteProjectRecord,
   deleteRabItemRecord,
+  ensureProductionMaterialsSynced,
   fetchProjectDetailRecords,
   recordMaterialUsageTransaction,
   saveProjectRecord,
@@ -54,6 +63,7 @@ import {
 import { ProjectTimelineCalendar } from './ProjectTimelineCalendar';
 import { ProjectWorkersTab } from './ProjectWorkersTab';
 import { RabMaterialsModal } from './RabMaterialsModal';
+import { SearchableCombobox } from './SearchableCombobox';
 import { useToast } from './Toast';
 
 interface ProjectsModuleProps {
@@ -159,6 +169,10 @@ export function ProjectsModule({
   const [rabMatQty, setRabMatQty] = useState('1');
   const [rabMatUnit, setRabMatUnit] = useState('pcs');
   const [rabMatPrice, setRabMatPrice] = useState('');
+  const [addingRabMatToDb, setAddingRabMatToDb] = useState(false);
+  const [customRabCategories, setCustomRabCategories] = useState<string[]>(() =>
+    loadCustomRabCategories()
+  );
   const [managingMaterialsRabItem, setManagingMaterialsRabItem] = useState<ProjectRabItem | null>(
     null
   );
@@ -214,6 +228,62 @@ export function ProjectsModule({
     () => computeWeightedRabProgress(rabItems),
     [rabItems]
   );
+
+  const allRabCategories = useMemo(
+    () =>
+      dedupeCatalogStrings([
+        ...DEFAULT_RAB_WORK_CATEGORIES,
+        ...customRabCategories,
+        ...rabItems.map((r) => r.category),
+      ]),
+    [customRabCategories, rabItems]
+  );
+
+  const rabCategoryOptions = useMemo(
+    () => allRabCategories.map((cat) => ({ id: cat, label: cat })),
+    [allRabCategories]
+  );
+
+  const productionMaterialOptions = useMemo(
+    () =>
+      productionMaterials.map((m) => ({
+        id: m.id,
+        label: m.name,
+        sublabel: `${m.category} · ${formatRupiah(m.unit_price)}/${m.unit}`,
+        badge: m.unit,
+      })),
+    [productionMaterials]
+  );
+
+  const warehouseStockOptions = useMemo(
+    () =>
+      warehouseStock.map((s) => ({
+        id: s.id,
+        label: s.item_name,
+        sublabel: `Tersedia: ${formatNumber(s.quantity)} ${s.unit} · ${formatRupiah(s.unit_price)}/${s.unit}`,
+        badge: `${formatNumber(s.quantity)} ${s.unit}`,
+      })),
+    [warehouseStock]
+  );
+
+  const handleAddCustomRabCategory = (rawName: string): string | null => {
+    const res = saveCustomRabCategory(rawName, allRabCategories);
+    if (!res) {
+      showToast('error', 'Nama Kategori Kosong', 'Masukkan nama kategori pekerjaan terlebih dahulu.');
+      return null;
+    }
+    if (!res.created) {
+      showToast(
+        'info',
+        'Kategori Sudah Tersedia',
+        `Kategori "${res.label}" sudah ada sehingga langsung dipilih.`
+      );
+      return res.label;
+    }
+    setCustomRabCategories(loadCustomRabCategories());
+    showToast('success', 'Kategori Ditambahkan', `Kategori "${res.label}" siap digunakan.`);
+    return res.label;
+  };
 
   useEffect(() => {
     try {
@@ -667,12 +737,13 @@ export function ProjectsModule({
     }
   };
 
-  const handleAddDraftMaterialInRabForm = () => {
-    const cleanName = rabMatName.trim();
+  const handleAddDraftMaterialInRabForm = async () => {
+    const cleanName = cleanCatalogLabel(rabMatName);
     const qty = parseFloat(rabMatQty || '0');
     const price = parseFloat(rabMatPrice || '0');
+    const cleanUnit = cleanCatalogLabel(rabMatUnit) || 'pcs';
     if (!cleanName) {
-      showToast('error', 'Nama Bahan Kosong', 'Pilih bahan dari database atau ketik nama bahan.');
+      showToast('error', 'Nama Bahan Kosong', 'Pilih bahan dari Bahan Produksi atau ketik nama bahan baru.');
       return;
     }
     if (Number.isNaN(qty) || qty <= 0) {
@@ -683,13 +754,58 @@ export function ProjectsModule({
       showToast('error', 'Harga Tidak Valid', 'Harga satuan bahan harus berupa angka positif.');
       return;
     }
+
+    const existingInItem = rabMaterialsDraft.find(
+      (m) => normalizeCatalogKey(m.name) === normalizeCatalogKey(cleanName)
+    );
+    if (existingInItem) {
+      showToast(
+        'warning',
+        'Bahan Sudah Ada di Item Ini',
+        `"${existingInItem.name}" sudah ada pada daftar bahan item ini agar tidak double.`
+      );
+      return;
+    }
+
+    let resolvedMaterialId = rabMatSelectedDbId || null;
+    const matchedMaster = productionMaterials.find(
+      (m) => normalizeCatalogKey(m.name) === normalizeCatalogKey(cleanName)
+    );
+
+    if (matchedMaster) {
+      resolvedMaterialId = matchedMaster.id;
+    } else {
+      setAddingRabMatToDb(true);
+      try {
+        const synced = await ensureProductionMaterialsSynced(
+          [
+            {
+              name: cleanName,
+              category: 'Material Bangunan',
+              unit: cleanUnit,
+              unit_price: price,
+              notes: `Ditambahkan otomatis dari Item RAB (${rabForm.item_name.trim() || 'Item Baru'})`,
+            },
+          ],
+          userId
+        );
+        if (synced[0]) resolvedMaterialId = synced[0].id;
+        await onReloadAll();
+      } catch (err) {
+        const msg = extractErrorMessage(err, 'Gagal menambahkan bahan ke Bahan Produksi.');
+        showToast('warning', 'Bahan Masuk ke RAB Saja', msg);
+      } finally {
+        setAddingRabMatToDb(false);
+      }
+    }
+
     setRabMaterialsDraft((prev) => [
       ...prev,
       {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        material_id: rabMatSelectedDbId || null,
-        name: cleanName,
-        unit: rabMatUnit.trim() || 'pcs',
+        material_id: resolvedMaterialId,
+        name: matchedMaster ? matchedMaster.name : cleanName,
+        unit: cleanUnit,
         quantity: qty,
         unit_price: price,
       },
@@ -724,6 +840,23 @@ export function ProjectsModule({
 
     setSavingRab(true);
     try {
+      if (rabMaterialsDraft.length > 0) {
+        try {
+          await ensureProductionMaterialsSynced(
+            rabMaterialsDraft.map((m) => ({
+              name: m.name,
+              unit: m.unit,
+              unit_price: m.unit_price,
+              notes: `Ditambahkan otomatis dari Item RAB (${rabForm.item_name.trim() || 'RAB'})`,
+            })),
+            userId
+          );
+          await onReloadAll();
+        } catch {
+          // Do not block saving RAB item if master sync encounters transient error
+        }
+      }
+
       const existingMeta = editingRab
         ? parseRabTimelineMeta(editingRab.notes).meta
         : {
@@ -749,7 +882,7 @@ export function ProjectsModule({
 
       const payload = {
         project_id: selectedProject.id,
-        category: rabForm.category.trim() || 'Umum',
+        category: cleanCatalogLabel(rabForm.category) || 'Umum',
         item_name: rabForm.item_name.trim(),
         volume: vol,
         unit: cleanUnit,
@@ -2124,13 +2257,21 @@ export function ProjectsModule({
                           <label className="block text-xs font-medium text-slate-700 mb-1">
                             Kategori Pekerjaan
                           </label>
-                          <input
-                            type="text"
+                          <SearchableCombobox
                             required
                             value={rabForm.category}
-                            onChange={(e) => setRabForm({ ...rabForm, category: e.target.value })}
-                            placeholder="Struktur / Finishing"
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
+                            options={rabCategoryOptions}
+                            onSelect={(opt) => setRabForm({ ...rabForm, category: opt.label })}
+                            onCreateNew={(typed) => {
+                              const added = handleAddCustomRabCategory(typed);
+                              if (added) {
+                                setRabForm({ ...rabForm, category: added });
+                              }
+                            }}
+                            createNewLabel={(typed) => `Tambah kategori "${typed}"`}
+                            placeholder="Pilih / ketik kategori pekerjaan..."
+                            emptyText="Kategori tidak ditemukan."
+                            inputClassName="py-2 text-sm"
                           />
                         </div>
                         <div className="lg:col-span-2">
@@ -2380,36 +2521,24 @@ export function ProjectsModule({
                             </div>
 
                             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
-                              <div className="sm:col-span-4">
+                              <div className="sm:col-span-6">
                                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                                  Pilih dari Database Bahan
+                                  Cari / Pilih Bahan dari Bahan Produksi (Otomatis Tersimpan jika Baru)
                                 </label>
-                                <select
-                                  value={rabMatSelectedDbId}
-                                  onChange={(e) => handleSelectDbMaterialInRabForm(e.target.value)}
-                                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
-                                >
-                                  <option value="">-- Pilih / Ketik Manual --</option>
-                                  {productionMaterials.map((m) => (
-                                    <option key={m.id} value={m.id}>
-                                      {m.name} ({formatRupiah(m.unit_price)}/{m.unit})
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                              <div className="sm:col-span-3">
-                                <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                                  Nama Bahan
-                                </label>
-                                <input
-                                  type="text"
+                                <SearchableCombobox
                                   value={rabMatName}
-                                  onChange={(e) => {
-                                    setRabMatName(e.target.value);
-                                    if (rabMatSelectedDbId) setRabMatSelectedDbId('');
+                                  options={productionMaterialOptions}
+                                  onSelect={(opt) => handleSelectDbMaterialInRabForm(opt.id)}
+                                  onCreateNew={(typed) => {
+                                    setRabMatSelectedDbId('');
+                                    setRabMatName(typed);
                                   }}
-                                  placeholder="Nama bahan"
-                                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-700 focus:outline-none"
+                                  createNewLabel={(typed) =>
+                                    `Tambah bahan baru "${typed}" ke Bahan Produksi`
+                                  }
+                                  placeholder="Ketik untuk mencari bahan produksi..."
+                                  emptyText="Belum ada bahan produksi yang cocok."
+                                  inputClassName="py-1.5 text-xs"
                                 />
                               </div>
                               <div className="sm:col-span-1">
@@ -2425,7 +2554,7 @@ export function ProjectsModule({
                                   className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-mono focus:border-blue-700 focus:outline-none"
                                 />
                               </div>
-                              <div className="sm:col-span-1">
+                              <div className="sm:col-span-2">
                                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
                                   Satuan
                                 </label>
@@ -2452,8 +2581,9 @@ export function ProjectsModule({
                               <div className="sm:col-span-1">
                                 <button
                                   type="button"
+                                  disabled={addingRabMatToDb}
                                   onClick={handleAddDraftMaterialInRabForm}
-                                  className="w-full inline-flex items-center justify-center rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
+                                  className="w-full inline-flex items-center justify-center rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
                                 >
                                   <Plus className="h-4 w-4" />
                                 </button>
@@ -2766,22 +2896,17 @@ export function ProjectsModule({
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div className="sm:col-span-2">
                           <label className="block text-xs font-medium text-slate-700 mb-1">
-                            Pilih Material dari Stok Gudang
+                            Cari / Pilih Material dari Stok Gudang
                           </label>
-                          <select
+                          <SearchableCombobox
                             required
-                            value={usageStockId}
-                            onChange={(e) => setUsageStockId(e.target.value)}
-                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
-                          >
-                            <option value="">-- Pilih Material Gudang --</option>
-                            {warehouseStock.map((s) => (
-                              <option key={s.id} value={s.id} disabled={Number(s.quantity) <= 0}>
-                                {s.item_name} — Tersedia: {formatNumber(s.quantity)} {s.unit} (
-                                {formatRupiah(s.unit_price)}/{s.unit})
-                              </option>
-                            ))}
-                          </select>
+                            value={selectedUsageStock?.item_name || ''}
+                            options={warehouseStockOptions}
+                            onSelect={(opt) => setUsageStockId(opt.id)}
+                            placeholder="Ketik & pilih material gudang..."
+                            emptyText="Material gudang tidak ditemukan."
+                            inputClassName="py-2 text-sm"
+                          />
                         </div>
 
                         <div>

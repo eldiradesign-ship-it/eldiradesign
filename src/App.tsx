@@ -292,6 +292,7 @@ function AppShell() {
               suppliers={suppliers}
               projects={projects}
               purchases={purchases}
+              productionMaterials={productionMaterials}
               onReloadAll={loadAllData}
               userId={session.user.id}
             />

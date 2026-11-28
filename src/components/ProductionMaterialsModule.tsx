@@ -18,9 +18,17 @@ import {
   saveProductionMaterialRecord,
   syncLocalFallbackMaterialsToCloud,
 } from '../lib/db';
+import {
+  DEFAULT_MATERIAL_CATEGORIES,
+  dedupeCatalogStrings,
+  loadCustomMaterialCategories,
+  normalizeCatalogKey,
+  saveCustomMaterialCategory,
+} from '../lib/catalog';
 import { formatRupiah } from '../lib/format';
 import { extractErrorMessage } from '../lib/supabase';
 import { ProductionMaterial, WarehouseStock } from '../types/database';
+import { SearchableCombobox } from './SearchableCombobox';
 import { useToast } from './Toast';
 
 interface ProductionMaterialsModuleProps {
@@ -31,16 +39,6 @@ interface ProductionMaterialsModuleProps {
   onOpenConnectionSettings: () => void;
   userId: string;
 }
-
-const MATERIAL_CATEGORIES = [
-  'Material Bangunan',
-  'Besi & Baja',
-  'Kayu & Triplek',
-  'Cat & Finishing',
-  'Listrik & Plumbing',
-  'Atap & Plafon',
-  'Lainnya',
-];
 
 export function ProductionMaterialsModule({
   productionMaterials,
@@ -58,6 +56,9 @@ export function ProductionMaterialsModule({
   const [saving, setSaving] = useState(false);
   const [importingStock, setImportingStock] = useState(false);
   const [syncingLocal, setSyncingLocal] = useState(false);
+  const [customCategories, setCustomCategories] = useState<string[]>(() =>
+    loadCustomMaterialCategories()
+  );
 
   const localFallbackItems = useMemo(() => {
     if (usingLocalFallback || !isSupabaseMode()) return [];
@@ -72,11 +73,21 @@ export function ProductionMaterialsModule({
     notes: '',
   });
 
-  const categories = useMemo(() => {
-    const existing = new Set(productionMaterials.map((m) => m.category).filter(Boolean));
-    MATERIAL_CATEGORIES.forEach((c) => existing.add(c));
-    return ['Semua', ...Array.from(existing)];
-  }, [productionMaterials]);
+  const allCategoryOptions = useMemo(
+    () =>
+      dedupeCatalogStrings([
+        ...DEFAULT_MATERIAL_CATEGORIES,
+        ...customCategories,
+        ...productionMaterials.map((m) => m.category),
+        ...warehouseStock.map((w) => w.category),
+      ]),
+    [customCategories, productionMaterials, warehouseStock]
+  );
+
+  const categories = useMemo(
+    () => ['Semua', ...allCategoryOptions],
+    [allCategoryOptions]
+  );
 
   const filteredMaterials = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -125,6 +136,18 @@ export function ProductionMaterialsModule({
     }
     if (Number.isNaN(price) || price < 0) {
       showToast('error', 'Harga Tidak Valid', 'Harga bahan harus berupa angka positif.');
+      return;
+    }
+
+    const duplicate = productionMaterials.find(
+      (m) => normalizeCatalogKey(m.name) === normalizeCatalogKey(cleanName) && m.id !== editingId
+    );
+    if (duplicate) {
+      showToast(
+        'error',
+        'Bahan Sudah Terdaftar',
+        `"${duplicate.name}" sudah ada di Database Bahan Produksi. Edit bahan tersebut jika ingin mengubah harga atau satuannya.`
+      );
       return;
     }
 
@@ -366,17 +389,28 @@ export function ProductionMaterialsModule({
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Kategori</label>
-            <select
+            <SearchableCombobox
               value={form.category}
-              onChange={(e) => setForm({ ...form, category: e.target.value })}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-700 focus:outline-none"
-            >
-              {MATERIAL_CATEGORIES.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
-              ))}
-            </select>
+              options={allCategoryOptions.map((cat) => ({
+                id: cat,
+                label: cat,
+              }))}
+              onSelect={(opt) => setForm({ ...form, category: opt.label })}
+              onCreateNew={(typed) => {
+                const res = saveCustomMaterialCategory(typed, allCategoryOptions);
+                if (!res) return;
+                setCustomCategories(loadCustomMaterialCategories());
+                setForm({ ...form, category: res.label });
+                showToast(
+                  res.created ? 'success' : 'info',
+                  res.created ? 'Kategori Ditambahkan' : 'Kategori Sudah Ada',
+                  res.label
+                );
+              }}
+              createNewLabel={(typed) => `Tambah kategori "${typed}"`}
+              placeholder="Cari atau tambah kategori..."
+              inputClassName="py-2 text-sm"
+            />
           </div>
 
           <div>

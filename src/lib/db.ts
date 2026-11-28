@@ -1,3 +1,4 @@
+import { cleanCatalogLabel, normalizeCatalogKey } from './catalog';
 import { todayISODate } from './format';
 import { extractErrorMessage, getSupabaseClient } from './supabase';
 import {
@@ -612,23 +613,32 @@ export async function createPurchaseRecords(
     const { error: purchaseErr } = await client.from('purchases').insert(purchaseRows);
     if (purchaseErr) throw purchaseErr;
 
-    // Fetch current warehouse stock once to match existing items (item_name + unit)
+    // Fetch current warehouse stock once to match existing items (normalized item_name + unit)
     const { data: currentStockData, error: stockFetchErr } = await client
       .from('warehouse_stock')
       .select('*');
     if (stockFetchErr) throw stockFetchErr;
 
     const currentStock = (currentStockData || []) as WarehouseStock[];
+    const syncedMaterialsPayload: Array<{
+      name: string;
+      category: string;
+      unit: string;
+      unit_price: number;
+    }> = [];
 
     for (const item of purchaseRows) {
+      const cleanName = cleanCatalogLabel(item.item_name);
+      const cleanUnit = cleanCatalogLabel(item.unit) || 'pcs';
       const existing = currentStock.find(
         (s) =>
-          s.item_name.trim().toLowerCase() === item.item_name.trim().toLowerCase() &&
-          s.unit.trim().toLowerCase() === item.unit.trim().toLowerCase()
+          normalizeCatalogKey(s.item_name) === normalizeCatalogKey(cleanName) &&
+          normalizeCatalogKey(s.unit) === normalizeCatalogKey(cleanUnit)
       );
 
       const incomingQty = Number(item.quantity);
       const incomingPrice = Number(item.unit_price);
+      let finalAvgPrice = incomingPrice;
 
       if (existing) {
         const oldQty = Number(existing.quantity);
@@ -636,27 +646,28 @@ export async function createPurchaseRecords(
         const newQty = oldQty + incomingQty;
         const weightedPrice =
           newQty > 0 ? (oldQty * oldPrice + incomingQty * incomingPrice) / newQty : incomingPrice;
+        finalAvgPrice = Math.round(weightedPrice * 100) / 100;
 
         const { error: updErr } = await client
           .from('warehouse_stock')
           .update({
             quantity: newQty,
-            unit_price: Math.round(weightedPrice * 100) / 100,
+            unit_price: finalAvgPrice,
           })
           .eq('id', existing.id);
         if (updErr) throw updErr;
 
         existing.quantity = newQty;
-        existing.unit_price = Math.round(weightedPrice * 100) / 100;
+        existing.unit_price = finalAvgPrice;
       } else {
         const code = `MAT-${Math.floor(1000 + Math.random() * 9000)}`;
         const { data: insertedStock, error: insErr } = await client
           .from('warehouse_stock')
           .insert({
             item_code: code,
-            item_name: item.item_name.trim(),
+            item_name: cleanName,
             category: item.category || 'Material Umum',
-            unit: item.unit.trim(),
+            unit: cleanUnit,
             quantity: incomingQty,
             min_stock: 5,
             unit_price: incomingPrice,
@@ -666,7 +677,16 @@ export async function createPurchaseRecords(
         if (insErr) throw insErr;
         if (insertedStock) currentStock.push(insertedStock as WarehouseStock);
       }
+
+      syncedMaterialsPayload.push({
+        name: cleanName,
+        category: item.category || 'Material Umum',
+        unit: cleanUnit,
+        unit_price: finalAvgPrice,
+      });
     }
+
+    await syncProductionMaterialsFromPurchases(syncedMaterialsPayload, purchaseRows[0]?.created_by || '');
     return;
   }
 
@@ -682,13 +702,17 @@ export async function createPurchaseRecords(
   db.purchases.unshift(...newItems);
 
   for (const item of newItems) {
+    const cleanName = cleanCatalogLabel(item.item_name);
+    const cleanUnit = cleanCatalogLabel(item.unit) || 'pcs';
     const incomingQty = Number(item.quantity);
     const incomingPrice = Number(item.unit_price);
     const targetIdx = db.warehouse_stock.findIndex(
       (s) =>
-        s.item_name.trim().toLowerCase() === item.item_name.trim().toLowerCase() &&
-        s.unit.trim().toLowerCase() === item.unit.trim().toLowerCase()
+        normalizeCatalogKey(s.item_name) === normalizeCatalogKey(cleanName) &&
+        normalizeCatalogKey(s.unit) === normalizeCatalogKey(cleanUnit)
     );
+
+    let finalAvgPrice = incomingPrice;
 
     if (targetIdx >= 0) {
       const oldItem = db.warehouse_stock[targetIdx];
@@ -697,23 +721,47 @@ export async function createPurchaseRecords(
       const newQty = oldQty + incomingQty;
       const weightedPrice =
         newQty > 0 ? (oldQty * oldPrice + incomingQty * incomingPrice) / newQty : incomingPrice;
+      finalAvgPrice = Math.round(weightedPrice * 100) / 100;
 
       db.warehouse_stock[targetIdx] = {
         ...oldItem,
         quantity: newQty,
-        unit_price: Math.round(weightedPrice * 100) / 100,
+        unit_price: finalAvgPrice,
         updated_at: now,
       };
     } else {
       db.warehouse_stock.push({
         id: generateId(),
         item_code: `MAT-${Math.floor(1000 + Math.random() * 9000)}`,
-        item_name: item.item_name.trim(),
+        item_name: cleanName,
         category: item.category || 'Material Umum',
-        unit: item.unit.trim(),
+        unit: cleanUnit,
         quantity: incomingQty,
         min_stock: 5,
         unit_price: incomingPrice,
+        created_at: now,
+        updated_at: now,
+      });
+    }
+
+    const matIdx = db.production_materials.findIndex(
+      (m) => normalizeCatalogKey(m.name) === normalizeCatalogKey(cleanName)
+    );
+    if (matIdx >= 0) {
+      db.production_materials[matIdx] = {
+        ...db.production_materials[matIdx],
+        unit_price: finalAvgPrice,
+        updated_at: now,
+      };
+    } else {
+      db.production_materials.push({
+        id: generateId(),
+        name: cleanName,
+        category: item.category || 'Material Umum',
+        unit: cleanUnit,
+        unit_price: finalAvgPrice,
+        notes: 'Ditambahkan otomatis dari Belanja Bahan',
+        created_by: item.created_by || null,
         created_at: now,
         updated_at: now,
       });
@@ -970,17 +1018,231 @@ export async function recordMaterialUsageTransaction(params: {
 }
 
 // --- PRODUCTION MATERIALS DATABASE ---
+async function syncProductionMaterialsFromPurchases(
+  items: Array<{ name: string; category: string; unit: string; unit_price: number }>,
+  userId: string
+): Promise<void> {
+  if (items.length === 0) return;
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  const { data: existingData, error: fetchErr } = await client
+    .from('production_materials')
+    .select('*');
+
+  if (fetchErr) {
+    if (isMissingTableError(fetchErr)) {
+      const db = readLocalDb();
+      const now = new Date().toISOString();
+      for (const item of items) {
+        const cleanName = cleanCatalogLabel(item.name);
+        const key = normalizeCatalogKey(cleanName);
+        const idx = db.production_materials.findIndex((m) => normalizeCatalogKey(m.name) === key);
+        if (idx >= 0) {
+          db.production_materials[idx] = {
+            ...db.production_materials[idx],
+            unit_price: item.unit_price,
+            updated_at: now,
+          };
+        } else {
+          db.production_materials.push({
+            id: generateId(),
+            name: cleanName,
+            category: item.category || 'Material Umum',
+            unit: item.unit || 'pcs',
+            unit_price: item.unit_price,
+            notes: 'Ditambahkan otomatis dari Belanja Bahan',
+            created_by: userId || null,
+            created_at: now,
+            updated_at: now,
+          });
+        }
+      }
+      writeLocalDb(db);
+      return;
+    }
+    throw fetchErr;
+  }
+
+  const existingList = (existingData || []) as ProductionMaterial[];
+  for (const item of items) {
+    const cleanName = cleanCatalogLabel(item.name);
+    const key = normalizeCatalogKey(cleanName);
+    const matched = existingList.find((m) => normalizeCatalogKey(m.name) === key);
+    if (matched) {
+      const { error: updErr } = await client
+        .from('production_materials')
+        .update({ unit_price: item.unit_price })
+        .eq('id', matched.id);
+      if (updErr) throw updErr;
+      matched.unit_price = item.unit_price;
+    } else {
+      const { data: inserted, error: insErr } = await client
+        .from('production_materials')
+        .insert({
+          name: cleanName,
+          category: item.category || 'Material Umum',
+          unit: item.unit || 'pcs',
+          unit_price: item.unit_price,
+          notes: 'Ditambahkan otomatis dari Belanja Bahan',
+          created_by: userId || null,
+        })
+        .select()
+        .single();
+      if (insErr) throw insErr;
+      if (inserted) existingList.push(inserted as ProductionMaterial);
+    }
+  }
+}
+
+export async function ensureProductionMaterialsSynced(
+  items: Array<{
+    name: string;
+    category?: string;
+    unit: string;
+    unit_price: number;
+    notes?: string;
+  }>,
+  userId: string
+): Promise<ProductionMaterial[]> {
+  if (items.length === 0) return [];
+
+  const dedupedItems: Array<{
+    name: string;
+    category: string;
+    unit: string;
+    unit_price: number;
+    notes: string;
+  }> = [];
+  const seenKeys = new Set<string>();
+  for (const item of items) {
+    const cleanName = cleanCatalogLabel(item.name);
+    if (!cleanName) continue;
+    const key = normalizeCatalogKey(cleanName);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    dedupedItems.push({
+      name: cleanName,
+      category: cleanCatalogLabel(item.category || '') || 'Material Bangunan',
+      unit: cleanCatalogLabel(item.unit) || 'pcs',
+      unit_price: Math.max(0, Number(item.unit_price || 0)),
+      notes: item.notes?.trim() || 'Ditambahkan otomatis dari Item RAB',
+    });
+  }
+
+  if (dedupedItems.length === 0) return [];
+
+  const client = getSupabaseClient();
+  if (client) {
+    const { data: existingData, error: fetchErr } = await client
+      .from('production_materials')
+      .select('*');
+
+    if (!fetchErr) {
+      const existingList = (existingData || []) as ProductionMaterial[];
+      const existingMap = new Map<string, ProductionMaterial>();
+      for (const m of existingList) {
+        existingMap.set(normalizeCatalogKey(m.name), m);
+      }
+
+      const toInsert = dedupedItems
+        .filter((item) => !existingMap.has(normalizeCatalogKey(item.name)))
+        .map((item) => ({
+          name: item.name,
+          category: item.category,
+          unit: item.unit,
+          unit_price: item.unit_price,
+          notes: item.notes,
+          created_by: userId || null,
+        }));
+
+      if (toInsert.length > 0) {
+        const { data: insertedRows, error: insErr } = await client
+          .from('production_materials')
+          .insert(toInsert)
+          .select();
+        if (insErr) throw insErr;
+        for (const row of (insertedRows || []) as ProductionMaterial[]) {
+          existingMap.set(normalizeCatalogKey(row.name), row);
+        }
+      }
+
+      return dedupedItems
+        .map((item) => existingMap.get(normalizeCatalogKey(item.name)))
+        .filter((m): m is ProductionMaterial => Boolean(m));
+    } else if (!isMissingTableError(fetchErr)) {
+      throw fetchErr;
+    }
+  }
+
+  const db = readLocalDb();
+  const now = new Date().toISOString();
+  const existingMap = new Map<string, ProductionMaterial>();
+  for (const m of db.production_materials) {
+    existingMap.set(normalizeCatalogKey(m.name), m);
+  }
+
+  let changed = false;
+  for (const item of dedupedItems) {
+    const key = normalizeCatalogKey(item.name);
+    if (!existingMap.has(key)) {
+      const created: ProductionMaterial = {
+        id: generateId(),
+        name: item.name,
+        category: item.category,
+        unit: item.unit,
+        unit_price: item.unit_price,
+        notes: item.notes,
+        created_by: userId || null,
+        created_at: now,
+        updated_at: now,
+      };
+      db.production_materials.push(created);
+      existingMap.set(key, created);
+      changed = true;
+    }
+  }
+  if (changed) writeLocalDb(db);
+
+  return dedupedItems
+    .map((item) => existingMap.get(normalizeCatalogKey(item.name)))
+    .filter((m): m is ProductionMaterial => Boolean(m));
+}
+
 export async function saveProductionMaterialRecord(
   editingId: string | null,
   payload: Omit<ProductionMaterial, 'id' | 'created_by' | 'created_at' | 'updated_at'>,
   userId: string
 ): Promise<ProductionMaterial> {
+  const cleanPayload = {
+    ...payload,
+    name: cleanCatalogLabel(payload.name),
+    category: cleanCatalogLabel(payload.category || '') || 'Material Bangunan',
+    unit: cleanCatalogLabel(payload.unit || '') || 'pcs',
+  };
+  const targetKey = normalizeCatalogKey(cleanPayload.name);
+
   const client = getSupabaseClient();
   if (client) {
+    const { data: existingList, error: checkErr } = await client
+      .from('production_materials')
+      .select('id, name');
+
+    if (!checkErr && existingList) {
+      const duplicate = (existingList as Array<{ id: string; name: string }>).find(
+        (m) => normalizeCatalogKey(m.name) === targetKey && m.id !== editingId
+      );
+      if (duplicate) {
+        throw new Error(
+          `Bahan "${duplicate.name}" sudah terdaftar di Database Bahan Produksi (tidak boleh double).`
+        );
+      }
+    }
+
     if (editingId) {
       const { data, error } = await client
         .from('production_materials')
-        .update(payload)
+        .update(cleanPayload)
         .eq('id', editingId)
         .select()
         .single();
@@ -989,7 +1251,7 @@ export async function saveProductionMaterialRecord(
     } else {
       const { data, error } = await client
         .from('production_materials')
-        .insert({ ...payload, created_by: userId })
+        .insert({ ...cleanPayload, created_by: userId })
         .select()
         .single();
       if (!error && data) return data as ProductionMaterial;
@@ -998,19 +1260,28 @@ export async function saveProductionMaterialRecord(
   }
 
   const db = readLocalDb();
+  const duplicateLocal = db.production_materials.find(
+    (m) => normalizeCatalogKey(m.name) === targetKey && m.id !== editingId
+  );
+  if (duplicateLocal) {
+    throw new Error(
+      `Bahan "${duplicateLocal.name}" sudah terdaftar di Database Bahan Produksi (tidak boleh double).`
+    );
+  }
+
   const now = new Date().toISOString();
   if (editingId) {
     let updated: ProductionMaterial | null = null;
     db.production_materials = db.production_materials.map((m) => {
       if (m.id === editingId) {
-        updated = { ...m, ...payload, updated_at: now };
+        updated = { ...m, ...cleanPayload, updated_at: now };
         return updated;
       }
       return m;
     });
     if (!updated) {
       updated = {
-        ...payload,
+        ...cleanPayload,
         id: editingId,
         created_by: userId,
         created_at: now,
@@ -1023,7 +1294,7 @@ export async function saveProductionMaterialRecord(
   }
 
   const created: ProductionMaterial = {
-    ...payload,
+    ...cleanPayload,
     id: generateId(),
     created_by: userId,
     created_at: now,

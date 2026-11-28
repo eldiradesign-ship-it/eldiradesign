@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Boxes, ExternalLink, Plus, Trash2, X } from 'lucide-react';
-import { saveProductionMaterialRecord } from '../lib/db';
+import { cleanCatalogLabel, normalizeCatalogKey } from '../lib/catalog';
+import { ensureProductionMaterialsSynced } from '../lib/db';
 import { formatNumber, formatRupiah } from '../lib/format';
 import {
   computeRabMaterialsTotal,
@@ -13,6 +14,7 @@ import {
   ProjectRabItem,
   RabProductionMaterial,
 } from '../types/database';
+import { SearchableCombobox } from './SearchableCombobox';
 import { useToast } from './Toast';
 
 interface RabMaterialsModalProps {
@@ -115,13 +117,14 @@ export function RabMaterialsModal({
     }
   };
 
-  const handleAddMaterialRow = () => {
-    const cleanName = customName.trim();
+  const handleAddMaterialRow = async () => {
+    const cleanName = cleanCatalogLabel(customName);
     const qty = parseFloat(customQty || '0');
     const price = parseFloat(customPrice || '0');
+    const cleanUnit = cleanCatalogLabel(customUnit) || 'pcs';
 
     if (!cleanName) {
-      showToast('error', 'Nama Bahan Kosong', 'Pilih bahan dari database atau ketik nama bahan.');
+      showToast('error', 'Nama Bahan Kosong', 'Pilih bahan dari daftar Bahan Produksi atau ketik nama baru.');
       return;
     }
     if (Number.isNaN(qty) || qty <= 0) {
@@ -133,11 +136,55 @@ export function RabMaterialsModal({
       return;
     }
 
+    const existingInItem = materials.find(
+      (m) => normalizeCatalogKey(m.name) === normalizeCatalogKey(cleanName)
+    );
+    if (existingInItem) {
+      showToast(
+        'warning',
+        'Bahan Sudah Ada di Item Ini',
+        `"${existingInItem.name}" sudah ada di daftar item ini. Silakan ubah jumlahnya langsung pada tabel di bawah agar tidak double.`
+      );
+      return;
+    }
+
+    let resolvedMaterialId = selectedDbId || null;
+    const matchedMaster = productionMaterials.find(
+      (m) => normalizeCatalogKey(m.name) === normalizeCatalogKey(cleanName)
+    );
+
+    if (matchedMaster) {
+      resolvedMaterialId = matchedMaster.id;
+    } else {
+      setSavingToDb(true);
+      try {
+        const synced = await ensureProductionMaterialsSynced(
+          [
+            {
+              name: cleanName,
+              category: 'Material Bangunan',
+              unit: cleanUnit,
+              unit_price: price,
+              notes: `Ditambahkan otomatis dari Item RAB (${rabItem.item_name})`,
+            },
+          ],
+          userId
+        );
+        if (synced[0]) resolvedMaterialId = synced[0].id;
+        await onReloadAll();
+      } catch (err) {
+        const msg = extractErrorMessage(err, 'Gagal menambahkan bahan ke Database Bahan Produksi.');
+        showToast('warning', 'Bahan Ditambahkan ke RAB Saja', msg);
+      } finally {
+        setSavingToDb(false);
+      }
+    }
+
     const nextEntry: RabProductionMaterial = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      material_id: selectedDbId || null,
-      name: cleanName,
-      unit: customUnit.trim() || 'pcs',
+      material_id: resolvedMaterialId,
+      name: matchedMaster ? matchedMaster.name : cleanName,
+      unit: cleanUnit,
       quantity: qty,
       unit_price: price,
     };
@@ -148,37 +195,6 @@ export function RabMaterialsModal({
     setCustomUnit('pcs');
     setCustomQty('1');
     setCustomPrice('');
-  };
-
-  const handleQuickSaveToMasterDb = async () => {
-    const cleanName = customName.trim();
-    const price = parseFloat(customPrice || '0');
-    if (!cleanName || Number.isNaN(price) || price < 0) {
-      showToast('error', 'Data Belum Lengkap', 'Isi nama bahan dan harga satuan terlebih dahulu.');
-      return;
-    }
-    setSavingToDb(true);
-    try {
-      const created = await saveProductionMaterialRecord(
-        null,
-        {
-          name: cleanName,
-          category: 'Material Bangunan',
-          unit: customUnit.trim() || 'pcs',
-          unit_price: price,
-          notes: 'Ditambahkan cepat dari Item RAB',
-        },
-        userId
-      );
-      setSelectedDbId(created.id);
-      showToast('success', 'Tersimpan ke Database Bahan', `${created.name} siap dipakai ulang.`);
-      await onReloadAll();
-    } catch (err) {
-      const msg = extractErrorMessage(err, 'Gagal menyimpan ke database bahan.');
-      showToast('error', 'Gagal Menyimpan', msg);
-    } finally {
-      setSavingToDb(false);
-    }
   };
 
   const handleUpdateRow = (
@@ -195,6 +211,23 @@ export function RabMaterialsModal({
   const handleSave = async (applyToUnitPrice: boolean) => {
     setSaving(true);
     try {
+      if (materials.length > 0) {
+        try {
+          await ensureProductionMaterialsSynced(
+            materials.map((m) => ({
+              name: m.name,
+              unit: m.unit,
+              unit_price: m.unit_price,
+              notes: `Ditambahkan otomatis dari Item RAB (${rabItem.item_name})`,
+            })),
+            userId
+          );
+          await onReloadAll();
+        } catch {
+          // Do not block saving RAB item if master sync hits transient error
+        }
+      }
+
       const normalizedUnit =
         effectiveServiceUnit === (rabItem.unit || 'unit') ? '' : effectiveServiceUnit;
       await onSaveMaterials(
@@ -369,37 +402,27 @@ export function RabMaterialsModal({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-              <div className="sm:col-span-4">
+              <div className="sm:col-span-6">
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                  Pilih dari Database Bahan
+                  Cari / Pilih Bahan dari Bahan Produksi (Otomatis Tersimpan jika Baru)
                 </label>
-                <select
-                  value={selectedDbId}
-                  onChange={(e) => handleSelectDbMaterial(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs focus:border-blue-700 focus:outline-none"
-                >
-                  <option value="">-- Pilih / Ketik Manual --</option>
-                  {productionMaterials.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name} ({formatRupiah(m.unit_price)}/{m.unit})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="sm:col-span-3">
-                <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                  Nama Bahan
-                </label>
-                <input
-                  type="text"
+                <SearchableCombobox
                   value={customName}
-                  onChange={(e) => {
-                    setCustomName(e.target.value);
-                    if (selectedDbId) setSelectedDbId('');
+                  options={productionMaterials.map((m) => ({
+                    id: m.id,
+                    label: m.name,
+                    sublabel: `${m.category} · ${formatRupiah(m.unit_price)}/${m.unit}`,
+                    badge: m.unit,
+                  }))}
+                  onSelect={(opt) => handleSelectDbMaterial(opt.id)}
+                  onCreateNew={(typed) => {
+                    setSelectedDbId('');
+                    setCustomName(typed);
                   }}
-                  placeholder="Nama bahan"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs focus:border-blue-700 focus:outline-none"
+                  createNewLabel={(typed) => `Tambah bahan baru "${typed}" ke Bahan Produksi`}
+                  placeholder="Ketik untuk mencari bahan produksi..."
+                  emptyText="Belum ada bahan produksi yang cocok."
+                  inputClassName="py-2 text-xs"
                 />
               </div>
 
@@ -415,7 +438,7 @@ export function RabMaterialsModal({
                 />
               </div>
 
-              <div className="sm:col-span-1">
+              <div className="sm:col-span-2">
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">Satuan</label>
                 <input
                   type="text"
@@ -443,29 +466,15 @@ export function RabMaterialsModal({
               <div className="sm:col-span-1">
                 <button
                   type="button"
+                  disabled={savingToDb}
                   onClick={handleAddMaterialRow}
-                  className="w-full inline-flex items-center justify-center rounded-lg bg-blue-700 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800 cursor-pointer"
+                  className="w-full inline-flex items-center justify-center rounded-lg bg-blue-700 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
                   title="Tambahkan bahan ke daftar"
                 >
                   <Plus className="h-4 w-4" />
                 </button>
               </div>
             </div>
-
-            {!selectedDbId && customName.trim() && customPrice !== '' && (
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  onClick={handleQuickSaveToMasterDb}
-                  disabled={savingToDb}
-                  className="text-[11px] font-medium text-blue-700 hover:underline cursor-pointer"
-                >
-                  {savingToDb
-                    ? 'Menyimpan...'
-                    : '+ Simpan bahan ini ke Database Bahan Produksi'}
-                </button>
-              </div>
-            )}
           </div>
 
           {/* List of Materials on this RAB Item */}
