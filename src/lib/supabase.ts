@@ -4,10 +4,13 @@ const STORAGE_URL_KEY = 'konstruktrack_supabase_url';
 const STORAGE_ANON_KEY = 'konstruktrack_supabase_anon_key';
 const STORAGE_MODE_KEY = 'konstruktrack_storage_mode'; // 'supabase' | 'local'
 
+const DEFAULT_SUPABASE_URL = 'https://tqtetmprkkvccezenjad.supabase.co';
+const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_Ezbu4nu_K51dCMAIgxAqTA_FdduOWVu';
+
 export interface SupabaseConfigInfo {
   url: string;
   anonKey: string;
-  source: 'env' | 'manual' | 'none';
+  source: 'env' | 'manual' | 'builtin' | 'none';
   activeMode: 'supabase' | 'local';
   hasSavedCredentials: boolean;
 }
@@ -55,6 +58,18 @@ export function getSupabaseConfig(): SupabaseConfigInfo {
     }
   } catch {
     // Ignore storage access errors
+  }
+
+  const builtinUrl = cleanValue(DEFAULT_SUPABASE_URL);
+  const builtinKey = cleanValue(DEFAULT_SUPABASE_ANON_KEY);
+  if (builtinUrl && builtinKey) {
+    return {
+      url: builtinUrl,
+      anonKey: builtinKey,
+      source: 'builtin',
+      activeMode: preferredMode,
+      hasSavedCredentials: true,
+    };
   }
 
   return {

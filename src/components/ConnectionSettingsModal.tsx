@@ -81,7 +81,7 @@ export function ConnectionSettingsModal({
 
   const [url, setUrl] = useState('');
   const [anonKey, setAnonKey] = useState('');
-  const [source, setSource] = useState<'env' | 'manual' | 'none'>('none');
+  const [source, setSource] = useState<'env' | 'manual' | 'builtin' | 'none'>('none');
   const [activeMode, setActiveMode] = useState<'supabase' | 'local'>('local');
   const [testing, setTesting] = useState(false);
   const [activeTab, setActiveTab] = useState<'config' | 'sql'>(initialTab);
@@ -270,6 +270,7 @@ export function ConnectionSettingsModal({
                 </strong>
                 {source === 'env' && ' · Dari Environment Variable'}
                 {source === 'manual' && ' · Profil Tersimpan'}
+                {source === 'builtin' && ' · Tersimpan Bawaan Aplikasi'}
               </p>
             </div>
           </div>
@@ -384,7 +385,13 @@ export function ConnectionSettingsModal({
               </div>
             )}
 
-            {!isEnvLocked && (
+            {source === 'builtin' && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-950">
+                Project URL &amp; Anon Public Key sudah <strong>tersimpan permanen di aplikasi</strong>. Browser atau komputer mana pun yang membuka aplikasi ini otomatis terhubung ke Supabase tanpa perlu setting koneksi ulang.
+              </div>
+            )}
+
+            {!isEnvLocked && source !== 'builtin' && (
               <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 space-y-1">
                 <p className="font-semibold text-slate-900">
                   Agar bisa login dengan username &amp; password yang sama di komputer lain:
